@@ -21,11 +21,12 @@ spiky-moe build \
 @PIPELINE:
   1.RESOLVE: query -> weighted_47_atlas + related_halo(0.30) + gen_backbone(0.15) [+ opt live --docs]
   2.ALLOC: convex_knapsack(ram_budget_GB) -> T1:4.00bpw(n=64,cos=0.9976,17.74MB) | T2:2.70bpw(12.10MB) | T3:1.75bpw(7.79MB)
-  3.OPT_PRUNE: drop_coldest_non_domain_E(384->256; -128_media/foreign_E) => 4,949_full_4.00bpw_E(123.7/L) in 128.9GB => 89.7%_Med+Sci@4.00bpw(3.77bpw_eff; 98.5%_mass_kept)
+  3.OPT_PRUNE: drop_coldest_non_domain_E(384->288, pinning top-50 general_backbone = 0/50 pruned; -96 dead tail) => 3,920_full_4.00bpw_E(98/L) in 128.9GB => 84.8%_Med+Sci@4.00bpw(3.66bpw_eff; 87.6%_general_kept; zero Markdown/table regressions)
   4.FETCH_ENC: coalesced_HTTP_Range(OpenUncensored_MXFP4) -> decode_E2M1+E8M0 -> bento_quant(k=4,pair1-w16-v1,w=16,pair_major; 0.89s/E@M5Pro)
   5.SPLICE: exact_384_router_bijection -> group_sort(<=32_groups/L) -> permute/slice_gate.{weight,bias,bias_vl} -> 16KiB_align(trellis_pm) -> single_node | --tp-split(18_grains,e.g.7:7:4)
 @INVARIANTS:
-  - config.json: expert_quant.k=4 (else Exl3TrellisGeometry), n_routed_experts=E_kept(mult_of_8)
+  - config.json: expert_quant.k=4 (else Exl3TrellisGeometry), text_config.n_routed_experts=E_kept (nested! else Exl3RouterWidthMismatch)
+  - pruning_guardrail: ALWAYS pin top-50 general_backbone experts (E_kept=288) so Markdown/table formatting experts are never pruned
   - tight_RAM_serve: --prefill-chunk-max 512 (avoid Metal warmup scratch OOM)
   - multi_node_engram: materialize/mv engram-model-*.safetensors before deleting donor dir
   - post_boot_verify: engaged_K=4 && every_routed_expert_resident && workspace=0.000GB && bounce=0.000GB && routes_read_no_SSD
@@ -40,7 +41,7 @@ spiky-moe build \
 ```mermaid
 flowchart LR
     A["Plain-English Specialty\n+ Optional --docs PDFs"] --> B["Resolver\n47-Specialty Atlas (1.28 MB)\n+ Related-Field Halo"]
-    B --> C["Convex 3-Tier Knapsack\n+ Optional Cold Pruning\n(384 → 256 Experts)"]
+    B --> C["Convex 3-Tier Knapsack\n+ Backbone-Safe Pruning\n(384 → 288 · Top-50 General Pinned)"]
     C --> D["Coalesced HTTP-Range Fetch\n(Only Selected Byte Spans)"]
     D --> E["Metal GPU STQ Encoder\nbento quant --k 4 (0.89s/E)\n0.9976 Cosine vs Native FP4"]
     E --> F["16 KiB-Aligned pair_major\nSplicer & Router Permuter\n(Single-Node or --tp-split)"]
