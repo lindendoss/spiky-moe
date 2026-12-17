@@ -120,10 +120,107 @@ SPECIALTY_KEYWORDS: dict[str, list[str]] = {
         "business", "strategy", "startup", "founder", "commercialization", "pricing", "reimbursement",
         "heor", "market access", "go-to-market", "gtm", "operations", "management", "economics",
     ],
+    # Full ABMS Clinical Medical & Surgical Specialties
+    "plastic_reconstructive_surgery": [
+        "plastic surgery", "reconstructive", "microsurgery", "free flap", "craniofacial", "burn surgery",
+        "oculoplastics", "hand surgery", "aesthetic surgery", "wound closure", "skin graft",
+    ],
+    "radiology_imaging": [
+        "radiology", "imaging", "mri", "ct scan", "pet scan", "ultrasound", "neuroradiology",
+        "interventional radiology", "mammography", "fluoroscopy", "x-ray", "radiologist",
+    ],
+    "rheumatology": [
+        "rheumatology", "rheumatoid", "lupus", "sle", "vasculitis", "scleroderma", "sjogren",
+        "ankylosing spondylitis", "gout", "dmard", "autoimmune rheumatology", "arthritis",
+    ],
+    "cardiology": [
+        "cardiology", "cardiac", "heart", "heart failure", "atrial fibrillation", "arrhythmia",
+        "coronary", "echocardiography", "interventional cardiology", "electrophysiology", "valvular",
+    ],
+    "dermatology": [
+        "dermatology", "dermatopathology", "skin", "psoriasis", "eczema", "atopic dermatitis",
+        "cutaneous", "melanoma", "basal cell", "squamous cell", "mohs",
+    ],
+    "endocrinology": [
+        "endocrinology", "endocrine", "diabetes", "insulin", "thyroid", "pituitary", "adrenal",
+        "osteoporosis", "metabolic", "hormone", "glp-1",
+    ],
+    "gastroenterology_hepatology": [
+        "gastroenterology", "hepatology", "gi", "liver", "ibd", "crohn", "ulcerative colitis",
+        "cirrhosis", "hepatitis", "endoscopy", "colonoscopy", "pancreas",
+    ],
+    "pulmonology_critical_care": [
+        "pulmonology", "pulmonary", "critical care", "icu", "ards", "ventilator", "asthma",
+        "copd", "interstitial lung", "sepsis", "respiratory",
+    ],
+    "nephrology": [
+        "nephrology", "renal", "kidney", "ckd", "aki", "glomerulonephritis", "dialysis",
+        "electrolytes", "acid-base", "hypertension",
+    ],
+    "infectious_disease": [
+        "infectious disease", "antimicrobial", "antibiotic", "antifungal", "antiviral", "hiv",
+        "tuberculosis", "fungal", "bacterial", "parasitic", "stewardship",
+    ],
+    "hematology": [
+        "hematology", "coagulation", "thrombosis", "anemia", "sickle cell", "leukemia", "lymphoma",
+        "myeloma", "bone marrow", "platelet", "hemostasis",
+    ],
+    "general_vascular_surgery": [
+        "general surgery", "vascular surgery", "surgery", "surgeon", "trauma surgery", "aneurysm",
+        "laparoscopic", "surgical oncology", "hernia", "bypass",
+    ],
+    "orthopedic_surgery": [
+        "orthopedic", "orthopedics", "orthopedic surgery", "arthroplasty", "joint replacement",
+        "fracture", "spine surgery", "sports medicine", "musculoskeletal", "acl",
+    ],
+    "neurology": [
+        "neurology", "neurologist", "stroke", "thrombectomy", "epilepsy", "seizure",
+        "multiple sclerosis", "parkinson", "neuromuscular", "migraine", "dementia",
+    ],
+    "psychiatry": [
+        "psychiatry", "psychiatrist", "psychopharmacology", "depression", "schizophrenia",
+        "bipolar", "anxiety", "addiction", "mental health",
+    ],
+    "pediatrics_obgyn": [
+        "pediatrics", "pediatric", "neonatology", "obgyn", "ob/gyn", "obstetrics", "gynecology",
+        "maternal-fetal", "pregnancy", "preeclampsia", "congenital",
+    ],
+    "emergency_anesthesiology": [
+        "emergency medicine", "anesthesiology", "anesthesia", "resuscitation", "airway",
+        "perioperative", "er", "ed", "pain medicine", "acute care",
+    ],
+    "pathology_lab_medicine": [
+        "pathology", "histopathology", "pathologist", "immunohistochemistry", "biopsy",
+        "cytology", "laboratory medicine", "molecular diagnostics",
+    ],
+    "urology_ent": [
+        "urology", "urologic", "prostate", "ent", "otolaryngology", "head and neck",
+        "cochlear", "sinusitis", "laryngology",
+    ],
 }
 
-# Umbrella presets so broad phrases like "all science" or "biotech founder" work effortlessly
+# Umbrella presets so broad phrases like "all science", "all medicine", or "doctor" work effortlessly
 UMBRELLA_PRESETS: dict[str, list[str]] = {
+    "all medicine": [
+        "ophthalmology", "oncology", "immunology", "clinical_medicine", "pharmacology",
+        "plastic_reconstructive_surgery", "radiology_imaging", "rheumatology", "cardiology",
+        "dermatology", "endocrinology", "gastroenterology_hepatology", "pulmonology_critical_care",
+        "nephrology", "infectious_disease", "hematology", "general_vascular_surgery",
+        "orthopedic_surgery", "neurology", "psychiatry", "pediatrics_obgyn",
+        "emergency_anesthesiology", "pathology_lab_medicine", "urology_ent",
+    ],
+    "physician": [
+        "clinical_medicine", "pharmacology", "cardiology", "pulmonology_critical_care",
+        "infectious_disease", "endocrinology", "nephrology", "gastroenterology_hepatology",
+        "hematology", "oncology", "rheumatology", "neurology", "radiology_imaging",
+        "emergency_anesthesiology", "pathology_lab_medicine",
+    ],
+    "doctor": [
+        "clinical_medicine", "pharmacology", "cardiology", "pulmonology_critical_care",
+        "infectious_disease", "endocrinology", "nephrology", "gastroenterology_hepatology",
+        "hematology", "oncology", "rheumatology", "neurology", "radiology_imaging",
+        "emergency_anesthesiology", "pathology_lab_medicine",
+    ],
     "all science": [
         "molecular_biology", "immunology", "neuroscience", "pharmacology", "medicinal_chemistry",
         "clinical_medicine", "organic_chemistry", "physical_analytical_chem",
@@ -175,6 +272,25 @@ RELATED_FIELDS: dict[str, list[str]] = {
     "quant_finance_markets": ["pure_applied_math", "corporate_finance_acct", "ai_machine_learning"],
     "corporate_finance_acct": ["biotech_pharma_finance", "quant_finance_markets", "business_strategy_ops", "corporate_contract_law"],
     "business_strategy_ops": ["corporate_finance_acct", "biotech_pharma_finance", "corporate_contract_law"],
+    "plastic_reconstructive_surgery": ["general_vascular_surgery", "dermatology", "ophthalmology", "orthopedic_surgery", "bioengineering"],
+    "radiology_imaging": ["oncology", "neurology", "cardiology", "orthopedic_surgery", "physics_optics_biophysics"],
+    "rheumatology": ["immunology", "clinical_medicine", "dermatology", "nephrology", "pharmacology"],
+    "cardiology": ["clinical_medicine", "pulmonology_critical_care", "general_vascular_surgery", "pharmacology", "radiology_imaging"],
+    "dermatology": ["immunology", "pathology_lab_medicine", "plastic_reconstructive_surgery", "oncology", "rheumatology"],
+    "endocrinology": ["clinical_medicine", "pharmacology", "molecular_biology", "nephrology", "cardiology"],
+    "gastroenterology_hepatology": ["clinical_medicine", "oncology", "general_vascular_surgery", "immunology", "infectious_disease"],
+    "pulmonology_critical_care": ["cardiology", "emergency_anesthesiology", "infectious_disease", "clinical_medicine", "nephrology"],
+    "nephrology": ["clinical_medicine", "cardiology", "endocrinology", "rheumatology", "pharmacology"],
+    "infectious_disease": ["immunology", "clinical_medicine", "pulmonology_critical_care", "pharmacology", "pathology_lab_medicine"],
+    "hematology": ["oncology", "immunology", "pathology_lab_medicine", "clinical_medicine", "pharmacology"],
+    "general_vascular_surgery": ["emergency_anesthesiology", "oncology", "plastic_reconstructive_surgery", "gastroenterology_hepatology", "cardiology"],
+    "orthopedic_surgery": ["radiology_imaging", "plastic_reconstructive_surgery", "rheumatology", "bioengineering", "emergency_anesthesiology"],
+    "neurology": ["neuroscience", "radiology_imaging", "psychiatry", "clinical_medicine", "pharmacology"],
+    "psychiatry": ["neurology", "neuroscience", "pharmacology", "clinical_medicine"],
+    "pediatrics_obgyn": ["clinical_medicine", "endocrinology", "infectious_disease", "molecular_biology", "emergency_anesthesiology"],
+    "emergency_anesthesiology": ["pulmonology_critical_care", "cardiology", "general_vascular_surgery", "pharmacology", "neurology"],
+    "pathology_lab_medicine": ["oncology", "hematology", "molecular_biology", "dermatology", "immunology"],
+    "urology_ent": ["oncology", "general_vascular_surgery", "nephrology", "radiology_imaging", "ophthalmology"],
 }
 
 

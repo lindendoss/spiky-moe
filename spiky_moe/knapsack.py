@@ -26,10 +26,11 @@ def load_atlas(atlas_path: str | Path) -> dict[str, Any]:
 
 def default_atlas_path() -> Path:
     here = Path(__file__).resolve().parent.parent
-    p = here / "atlas" / "deepseek_v41_28domains.json.gz"
-    if p.exists():
-        return p
-    raise FileNotFoundError(f"Default atlas not found at {p}. Pass --atlas explicitly.")
+    for fname in ("deepseek_v41_47domains.json.gz", "deepseek_v41_28domains.json.gz"):
+        p = here / "atlas" / fname
+        if p.exists():
+            return p
+    raise FileNotFoundError(f"Default atlas not found under {here / 'atlas'}. Pass --atlas explicitly.")
 
 
 def distortion(bpw: float) -> float:

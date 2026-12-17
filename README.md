@@ -24,10 +24,10 @@ In a 384-expert Mixture-of-Experts model (`DeepSeek-V4.1-Flash-1214`, 552B total
 
 ## How It Works (Zero Friction)
 
-1. **Pre-Profiled 28-Specialty Canonical Atlas (`atlas/deepseek_v41_28domains.json.gz`):**
-   We profiled **28 scientific, medical, engineering, math, CS, legal, and financial specialties** individually across all 40 layers × 384 experts, indexed by canonical base expert ID and verified by 16-hex BF16 router-row SHA-256 fingerprints. You don't have to download or boot a 552B model just to profile routers.
+1. **Pre-Profiled 47-Specialty Canonical Atlas (`atlas/deepseek_v41_47domains.json.gz`, `1.28 MB`):**
+   We profiled **47 specialties** individually across all 40 layers × 384 experts — including **25 clinical medical & surgical specialties** (every major ABMS specialty) plus all core sciences, engineering, math, CS/AI, drug dev/FDA, patent/corporate law, and biotech/quant/corporate finance — indexed by canonical base expert ID and verified by 16-hex BF16 router-row SHA-256 fingerprints. You don't have to download or boot a 552B model just to profile routers.
 2. **Automatic Specialty + Related-Field Resolver (`spiky-moe resolve`):**
-   Describe your work in plain English (e.g. `"solid-state batteries, DFT, electrochemistry, patent law"`). `spiky-moe` maps it to a weighted blend across the 28-specialty Atlas, propagates a configurable **related-field halo** (`--halo 0.30`) to neighboring disciplines, and preserves a **general reasoning backbone** (`--backbone 0.15`).
+   Describe your work in plain English (e.g. `"solid-state batteries, DFT, electrochemistry, patent law"` or `"all medicine, all science, patent law"`). `spiky-moe` maps it to a weighted blend across the 47-specialty Atlas, propagates a configurable **related-field halo** (`--halo 0.30`) to neighboring disciplines, and preserves a **general reasoning backbone** (`--backbone 0.15`).
 3. **3-Tier Convex Rate-Distortion Knapsack (`spiky-moe plan`):**
    Given your RAM budget (`--ram-budget 129`), allocates every `(layer, expert)` across three tiers:
    - **Tier 1 (`4.00 bpw` bare-model STQ):** Your spikiest specialty experts, encoded directly from native MXFP4 (`0.9976` cosine).
@@ -103,16 +103,17 @@ Hardware: `2× M5 Pro 64 GB + 1× M4 Pro 48 GB` (`7:7:4` asymmetric TP over 80 G
 
 ---
 
-## Included 28-Specialty Atlas
+## Included 47-Specialty Atlas
 
 | Category | Specialties |
 |---|---|
-| **Life Sciences & Medicine** | `molecular_biology`, `immunology`, `neuroscience`, `pharmacology`, `medicinal_chemistry`, `ophthalmology`, `oncology`, `clinical_medicine`, `epidemiology_biostats` |
-| **Chemistry, Physics & Engineering** | `organic_chemistry`, `physical_analytical_chem`, `physics_quantum_condmat`, `physics_optics_biophysics`, `materials_science`, `bioengineering`, `electrical_robotics_eng`, `mechanical_aero_eng` |
-| **Math, CS & AI** | `pure_applied_math`, `computer_science_systems`, `ai_machine_learning` |
-| **Drug Development & Regulation** | `drug_development_cmc`, `fda_pharma_regulation` |
-| **Law** | `patent_law_ip`, `corporate_contract_law` |
-| **Finance & Business** | `biotech_pharma_finance`, `quant_finance_markets`, `corporate_finance_acct`, `business_strategy_ops` |
+| **Clinical Medicine & Surgery (25)** | `ophthalmology`, `oncology`, `immunology`, `clinical_medicine`, `pharmacology`, `plastic_reconstructive_surgery`, `radiology_imaging`, `rheumatology`, `cardiology`, `dermatology`, `endocrinology`, `gastroenterology_hepatology`, `pulmonology_critical_care`, `nephrology`, `infectious_disease`, `hematology`, `general_vascular_surgery`, `orthopedic_surgery`, `neurology`, `psychiatry`, `pediatrics_obgyn`, `emergency_anesthesiology`, `pathology_lab_medicine`, `urology_ent`, `epidemiology_biostats` |
+| **Basic Biomedical & Life Sciences (3)** | `molecular_biology`, `medicinal_chemistry`, `neuroscience` |
+| **Chemistry, Physics & Engineering (8)** | `organic_chemistry`, `physical_analytical_chem`, `physics_quantum_condmat`, `physics_optics_biophysics`, `materials_science`, `bioengineering`, `electrical_robotics_eng`, `mechanical_aero_eng` |
+| **Math, CS & AI (3)** | `pure_applied_math`, `computer_science_systems`, `ai_machine_learning` |
+| **Drug Development & Regulation (2)** | `drug_development_cmc`, `fda_pharma_regulation` |
+| **Law (2)** | `patent_law_ip`, `corporate_contract_law` |
+| **Finance & Business (4)** | `biotech_pharma_finance`, `quant_finance_markets`, `corporate_finance_acct`, `business_strategy_ops` |
 
 ---
 
