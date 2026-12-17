@@ -42,7 +42,7 @@ This Hugging Face repository ships:
 ## One-Line Researcher Onboarding (Pick Specialty + Model Size + Multi-Device Split)
 ```bash
 # Interactive wizard (auto-detects RAM, computes optimal 1/2/3-Mac 18-grain TP split):
-curl -fsSL https://raw.githubusercontent.com/<GITHUB_HANDLE>/spiky-moe/main/onboard.sh | bash
+curl -fsSL https://raw.githubusercontent.com/lindendoss/spiky-moe/main/onboard.sh | bash
 
 # Or one-line non-interactive plan:
 spiky-moe onboard \

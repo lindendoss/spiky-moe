@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Spiky-MoE One-Line Researcher Onboarding
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/<YOUR_HANDLE>/spiky-moe/main/onboard.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/lindendoss/spiky-moe/main/onboard.sh | bash
 #   # Or non-interactive:
 #   bash onboard.sh --specialty "ophthalmology, pharmacology" --mode maxstem-288 --devices "64,64,48" --yes
 set -euo pipefail
 
-REPO_URL="${SPIKY_MOE_REPO:-https://github.com/spiky-moe/spiky-moe.git}"
+REPO_URL="${SPIKY_MOE_REPO:-https://github.com/lindendoss/spiky-moe.git}"
 INSTALL_DIR="${SPIKY_MOE_DIR:-$HOME/.spiky-moe}"
 
 echo "=== Spiky-MoE: One-Line Researcher Onboarding ==="

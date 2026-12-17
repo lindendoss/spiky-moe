@@ -5,7 +5,7 @@
 ### One-Line Researcher Onboarding (Pick Expertise + Model Size + Multi-Device Split)
 ```bash
 # Interactive wizard: auto-detects RAM, picks your expertise, solves 1/2/3-Mac TP split:
-curl -fsSL https://raw.githubusercontent.com/<GITHUB_HANDLE>/spiky-moe/main/onboard.sh | bash
+curl -fsSL https://raw.githubusercontent.com/lindendoss/spiky-moe/main/onboard.sh | bash
 
 # Or one-line non-interactive plan (e.g., 3 mismatched Macs: 64 + 64 + 48 GB -> 7:7:4):
 spiky-moe onboard \
@@ -15,7 +15,7 @@ spiky-moe onboard \
   --yes
 ```
 
-> **Pure FP8 / Zero-Encoding Users (Sushi SSD-Streaming or STBLarge `04-usage-split`):** Drop any pre-built [`presets/*/expert_usage.json`](presets/) straight into your model folder (or pull directly from Hugging Face: [`huggingface.co/datasets/<HF_HANDLE>/spiky-moe-atlas`](https://huggingface.co/datasets/<HF_HANDLE>/spiky-moe-atlas)) to pin your specialty's hot experts in head-node RAM with zero re-encoding.
+> **Pure FP8 / Zero-Encoding Users (Sushi SSD-Streaming or STBLarge `04-usage-split`):** Drop any pre-built [`presets/*/expert_usage.json`](presets/) straight into your model folder (or pull directly from Hugging Face: [`huggingface.co/datasets/lindend/spiky-moe-atlas`](https://huggingface.co/datasets/lindend/spiky-moe-atlas)) to pin your specialty's hot experts in head-node RAM with zero re-encoding.
 
 ---
 
@@ -94,7 +94,7 @@ flowchart LR
 ## Quickstart
 
 ```bash
-git clone https://github.com/your-org/spiky-moe.git
+git clone https://github.com/lindendoss/spiky-moe.git
 cd spiky-moe
 pip install -e .
 
@@ -188,6 +188,6 @@ MIT License. Compatible with [Sushi](https://github.com/sushi-ml) STQ (`pair1-w1
 @software{spiky_moe_2026,
   title  = {Spiky-MoE: Router-Guided Domain-Targeted Mixed-Precision MoE Quantization},
   year   = {2026},
-  url    = {https://github.com/your-org/spiky-moe}
+  url    = {https://github.com/lindendoss/spiky-moe}
 }
 ```
