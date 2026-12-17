@@ -13,6 +13,7 @@ from .builder import (
     build_spiky_pack,
 )
 from .knapsack import blend_atlas_importance, default_atlas_path, load_atlas, solve_3tier_knapsack
+from .onboard import run_onboarding
 from .profiler import profile_docs_live
 from .resolver import resolve_specialty
 
@@ -124,9 +125,19 @@ def main():
     ap.add_argument("--version", action="version", version=f"spiky-moe {__version__}")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
-    p_at = sub.add_parser("atlas", help="List all 28 pre-profiled specialties in the Domain Expert Atlas")
+    p_at = sub.add_parser("atlas", help="List all 47 pre-profiled specialties in the Domain Expert Atlas")
     p_at.add_argument("--atlas", default=None)
     p_at.set_defaults(func=cmd_atlas)
+
+    p_ob = sub.add_parser("onboard", help="Interactive one-line researcher onboarding: pick specialty, model mode, & multi-device split")
+    p_ob.add_argument("--specialty", default=None, help="Optional plain-English specialty (skips interactive prompt)")
+    p_ob.add_argument("--mode", choices=["maxstem-288", "full-384", "compact-256", "fp8-pin"], default=None)
+    p_ob.add_argument("--devices", default=None, help='Comma-separated RAM (GB) per device, e.g. "64,64,48" or "192"')
+    p_ob.add_argument("--ram-budget", type=float, default=None, help="Optional routed-expert RAM budget override in GB")
+    p_ob.add_argument("--out", default=None, help="Output directory for spiky_plan.json, expert_usage.json, and launch script")
+    p_ob.add_argument("--atlas", default=None)
+    p_ob.add_argument("--yes", action="store_true", help="Non-interactive mode using auto-detected defaults")
+    p_ob.set_defaults(func=run_onboarding)
 
     p_res = sub.add_parser("resolve", help="Preview how a specialty string maps to Atlas fields + related halo")
     p_res.add_argument("specialty", help='e.g. "immunology, CAR-T, oncology, patent law"')

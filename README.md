@@ -1,13 +1,21 @@
 # Spiky-MoE
 
-**One-command Domain-Targeted Mixed-Precision MoE Quantization & Selective Expert Pruning — pack near-uncompressed `4.00 bpw` STEM, Medicine, Law, and Finance into consumer Apple Silicon RAM at `87–105+ tok/s`.**
+**One-line Researcher Onboarding & Domain-Targeted Mixed-Precision MoE Quantization — pack near-uncompressed `4.00 bpw` Medicine, Science, Law, and Finance into desktop RAM at `82–105+ tok/s` (`0` SSD reads).**
 
+### One-Line Researcher Onboarding (Pick Expertise + Model Size + Multi-Device Split)
 ```bash
-spiky-moe build \
-  --specialty "all medicine, all science, patent law, finance" \
-  --ram-budget 129 \
-  --out ~/models/spiky-stem
+# Interactive wizard: auto-detects RAM, picks your expertise, solves 1/2/3-Mac TP split:
+curl -fsSL https://raw.githubusercontent.com/<GITHUB_HANDLE>/spiky-moe/main/onboard.sh | bash
+
+# Or one-line non-interactive plan (e.g., 3 mismatched Macs: 64 + 64 + 48 GB -> 7:7:4):
+spiky-moe onboard \
+  --specialty "ophthalmology, pharmacology, molecular biology, patent law" \
+  --mode maxstem-288 \
+  --devices "64,64,48" \
+  --yes
 ```
+
+> **Pure FP8 / Zero-Encoding Users (Sushi SSD-Streaming or STBLarge `04-usage-split`):** Drop any pre-built [`presets/*/expert_usage.json`](presets/) straight into your model folder to pin your specialty's hot experts in head-node RAM with zero re-encoding.
 
 ---
 
