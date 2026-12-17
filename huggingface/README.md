@@ -26,6 +26,8 @@ size_categories:
 # Spiky-MoE: 47-Specialty Canonical Expert Atlas (`DeepSeek-V4.1-Flash-1214`)
 
 > **Make a 552B frontier MoE model *spiky* on your exact scientific, medical, engineering, legal, or financial specialty — keeping full bare-model `4.00 bpw` precision inside your fields while fitting 100% RAM-resident in `128.9 GB` at `82–105+ tok/s` (`0` SSD reads).**
+>
+> **Pre-Baked Uncensored Model Ready to Run:** [`lindend/DeepSeek-V4.1-Flash-1214-Uncensored-Spiky-MAX-STEM-288`](https://huggingface.co/lindend/DeepSeek-V4.1-Flash-1214-Uncensored-Spiky-MAX-STEM-288) (`131.5 GiB` canonical unsliced Sushi STQ, `3,920` full `4.00 bpw` STEM+Medicine experts).
 
 ## Why This Exists
 Generic web calibration misses **`83%`** of a specialist's top-50 routed experts in fine-grained MoEs (`40 layers × 384 experts`). Within a single specialty, just **`2.6%`** of experts (`10/384`) carry **`45–53%`** of router mass.

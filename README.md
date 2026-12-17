@@ -21,6 +21,8 @@ spiky-moe onboard \
   --yes
 ```
 
+> **Pre-Baked Uncensored Checkpoint (`131.5 GiB`, 100% RAM-resident in `~128.9 GB`, `3,920` full `4.00 bpw` STEM+Medicine experts):** Download directly from Hugging Face: [`lindend/DeepSeek-V4.1-Flash-1214-Uncensored-Spiky-MAX-STEM-288`](https://huggingface.co/lindend/DeepSeek-V4.1-Flash-1214-Uncensored-Spiky-MAX-STEM-288)
+>
 > **Pure FP8 / Zero-Encoding Users (Sushi SSD-Streaming or STBLarge `04-usage-split`):** Drop any pre-built [`presets/*/expert_usage.json`](presets/) straight into your model folder (or pull directly from Hugging Face: [`huggingface.co/datasets/lindend/spiky-moe-atlas`](https://huggingface.co/datasets/lindend/spiky-moe-atlas)) to pin your specialty's hot experts in head-node RAM with zero re-encoding.
 
 ---
