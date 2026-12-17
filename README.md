@@ -1,40 +1,84 @@
 # Spiky-MoE
 
-**One-command Domain-Targeted Mixed-Precision MoE Quantization — make a 552B model spiky on your exact specialty and related fields, 100% RAM-resident on consumer Apple Silicon.**
+**One-command Domain-Targeted Mixed-Precision MoE Quantization & Selective Expert Pruning — pack near-uncompressed `4.00 bpw` STEM, Medicine, Law, and Finance into consumer Apple Silicon RAM at `87–105+ tok/s`.**
 
 ```bash
 spiky-moe build \
-  --specialty "ophthalmology, corneal pharmacology, FDA IND regulation, patent law" \
+  --specialty "all medicine, all science, patent law, finance" \
   --ram-budget 129 \
-  --out ~/models/spiky-ophtho
+  --out ~/models/spiky-stem
 ```
 
 ---
 
-## The Core Insight
+## Machine-Speak Spec (Agent-Dense Summary)
 
-In a 384-expert Mixture-of-Experts model (`DeepSeek-V4.1-Flash-1214`, 552B total / 37B active), **routing is extraordinarily domain-spiky**:
-- Within any single scientific or professional specialty, **just the top `10 / 384` experts (`2.6%` of the model) carry `45–53%` of all router weight**.
-- **~83% of domain-hot experts are missed by generic web-corpus calibration.** Standard uniform or web-Zipf quants waste RAM on obscure non-domain experts while starving the exact experts your work hits every token.
-- Because `DeepSeek-V4.1-Flash-1214`'s native unquantized experts are **MXFP4 (`4.25 bpw`)**, selectively re-encoding just the top `~17` specialty experts per layer directly from the bare MXFP4 checkpoint to **`4.00 bpw` STQ** (`0.9976` cosine similarity — **`11×` lower error than `2.50 bpw`**) while packing cold non-domain experts at `1.5–2.0 bpw` produces a **`129 GB` model that is *higher precision on your specialty* (`2.81 bpw` domain-weighted) than a `186 GB` uniform `2.7bpw` quant** — while running **100% RAM-resident at `87–104 tok/s`** with zero SSD streaming.
-
-> **Not fine-tuning:** Zero gradient steps are run. Every weight comes directly from the base model — this is **Router-Guided Per-Expert Mixed-Precision Post-Training Quantization (PTQ)** via convex rate-distortion knapsack allocation.
+```text
+@SPEC:spiky-moe v0.1 | TYPE:router-guided_PTQ+selective_pruning (!=fine-tuning; 0_grad_steps)
+@TARGET:DeepSeek-V4.1-Flash-1214 (552B_tot/37B_act, 40L x 384E, top_k=6, n_group=1, native=FP8_trunk+MXFP4_4.25bpw_experts)
+@DISCOVERY:single_specialty_top10E(2.6%)=45-53%_router_mass; generic_web_Zipf_misses=83%_domain_top50E
+@ATLAS:atlas/deepseek_v41_47domains.json.gz (1.28MB, 47_specialties=25_ABMS_med+13_STEM+9_law/reg/fin, canonical_id+sha256_16_router_fp)
+@PIPELINE:
+  1.RESOLVE: query -> weighted_47_atlas + related_halo(0.30) + gen_backbone(0.15) [+ opt live --docs]
+  2.ALLOC: convex_knapsack(ram_budget_GB) -> T1:4.00bpw(n=64,cos=0.9976,17.74MB) | T2:2.70bpw(12.10MB) | T3:1.75bpw(7.79MB)
+  3.OPT_PRUNE: drop_coldest_non_domain_E(384->256; -128_media/foreign_E) => 4,949_full_4.00bpw_E(123.7/L) in 128.9GB => 89.7%_Med+Sci@4.00bpw(3.77bpw_eff; 98.5%_mass_kept)
+  4.FETCH_ENC: coalesced_HTTP_Range(OpenUncensored_MXFP4) -> decode_E2M1+E8M0 -> bento_quant(k=4,pair1-w16-v1,w=16,pair_major; 0.89s/E@M5Pro)
+  5.SPLICE: exact_384_router_bijection -> group_sort(<=32_groups/L) -> permute/slice_gate.{weight,bias,bias_vl} -> 16KiB_align(trellis_pm) -> single_node | --tp-split(18_grains,e.g.7:7:4)
+@INVARIANTS:
+  - config.json: expert_quant.k=4 (else Exl3TrellisGeometry), n_routed_experts=E_kept(mult_of_8)
+  - tight_RAM_serve: --prefill-chunk-max 512 (avoid Metal warmup scratch OOM)
+  - multi_node_engram: materialize/mv engram-model-*.safetensors before deleting donor dir
+  - post_boot_verify: engaged_K=4 && every_routed_expert_resident && workspace=0.000GB && bounce=0.000GB && routes_read_no_SSD
+@CLI: spiky-moe {atlas | resolve "<q>" | plan --specialty "<q>" --ram-budget 129 | build ... | profile --docs <dir>}
+@AGENT_DOC: AGENTS.md (symlinked CLAUDE.md, GEMINI.md)
+```
 
 ---
 
-## How It Works (Zero Friction)
+## Architecture
 
-1. **Pre-Profiled 47-Specialty Canonical Atlas (`atlas/deepseek_v41_47domains.json.gz`, `1.28 MB`):**
-   We profiled **47 specialties** individually across all 40 layers × 384 experts — including **25 clinical medical & surgical specialties** (every major ABMS specialty) plus all core sciences, engineering, math, CS/AI, drug dev/FDA, patent/corporate law, and biotech/quant/corporate finance — indexed by canonical base expert ID and verified by 16-hex BF16 router-row SHA-256 fingerprints. You don't have to download or boot a 552B model just to profile routers.
-2. **Automatic Specialty + Related-Field Resolver (`spiky-moe resolve`):**
-   Describe your work in plain English (e.g. `"solid-state batteries, DFT, electrochemistry, patent law"` or `"all medicine, all science, patent law"`). `spiky-moe` maps it to a weighted blend across the 47-specialty Atlas, propagates a configurable **related-field halo** (`--halo 0.30`) to neighboring disciplines, and preserves a **general reasoning backbone** (`--backbone 0.15`).
-3. **3-Tier Convex Rate-Distortion Knapsack (`spiky-moe plan`):**
-   Given your RAM budget (`--ram-budget 129`), allocates every `(layer, expert)` across three tiers:
-   - **Tier 1 (`4.00 bpw` bare-model STQ):** Your spikiest specialty experts, encoded directly from native MXFP4 (`0.9976` cosine).
-   - **Tier 2 (`2.50–3.50 bpw` STQ):** Warm secondary domain + core backbone experts.
-   - **Tier 3 (`1.50–2.00 bpw` STQ):** Cold non-domain tail (kept 100% RAM-resident).
-4. **Zero-Bloat HTTP-Range Builder (`spiky-moe build`):**
-   Fetches **only** the exact expert byte ranges selected by the knapsack from HuggingFace (no 850 GB full downloads), GPU-encodes Tier-1 experts with Sushi's `bento quant --k 4`, splices all 3 tiers under the shared `pair1-w16-v1` codebook, permutes routers in-place, and writes either a standard portable model (192–512 GB Macs) or a pre-sliced multi-Mac pack (`--tp-split 7:7:4`).
+```mermaid
+flowchart LR
+    A["Plain-English Specialty\n+ Optional --docs PDFs"] --> B["Resolver\n47-Specialty Atlas (1.28 MB)\n+ Related-Field Halo"]
+    B --> C["Convex 3-Tier Knapsack\n+ Optional Cold Pruning\n(384 → 256 Experts)"]
+    C --> D["Coalesced HTTP-Range Fetch\n(Only Selected Byte Spans)"]
+    D --> E["Metal GPU STQ Encoder\nbento quant --k 4 (0.89s/E)\n0.9976 Cosine vs Native FP4"]
+    E --> F["16 KiB-Aligned pair_major\nSplicer & Router Permuter\n(Single-Node or --tp-split)"]
+    F --> G["Sushi Serve\n100% RAM-Resident\n87–105+ tok/s · 0 SSD I/O"]
+```
+
+---
+
+## Why This Works (And What It Is vs. Isn't)
+
+- **Not fine-tuning:** Zero gradient steps, zero catastrophic forgetting, zero training instability. This is **Router-Guided Mixed-Precision MoE Post-Training Quantization (PTQ) + Selective Cold-Expert Pruning**.
+- **Native base model is MXFP4 (`4.25 bpw`):** DeepSeek released `DeepSeek-V4.1-Flash-1214` with an FP8 trunk and MXFP4 (`4.25 bpw`) routed experts. Re-encoding selected bare MXFP4 experts to `4.00 bpw` STQ (`pair1-w16-v1` trellis) measured **`0.9976` cosine similarity (`23.2 dB` SNR — `11×` lower quantization error than `2.50 bpw`)**, matching native bare-model fidelity.
+- **Extreme domain spikiness:**
+  - Across all 47 profiled fields, **just the top `10 / 384` experts (`2.6%`) carry `45–53%` of router weight** (`oncology 52.9%`, `neuroscience 52.8%`, `pulmonology/ICU 52.8%`, `organic chemistry 52.2%`, `rheumatology 50.9%`, `molecular biology 50.5%`, `physics 49.9%`).
+  - **~83% of domain-hot experts are missed by generic web calibration.**
+
+### Two Modes: Full `384`-Expert Spiky vs. Pruned `256`-Expert **MAX-STEM**
+
+| Mode (`129 GB` RAM-Resident) | Experts Kept / Pruned | Full `4.00 bpw` Experts | Medicine & Science @ `4.00 bpw` | Effective Precision | General English Kept |
+|---|---|---:|---:|---:|---:|
+| Uniform `2.7bpw` *(baseline, 186 GB)* | `384 / 0` *(SSD-streamed)* | `0` *(92% @ 2.50)* | `0%` | `~2.55 bpw` | `100%` |
+| **Spiky `384`** *(zero pruning)* | `384 / 0` | `673` (`16.8 / L`) | `~44–54%` | **`2.85 bpw`** | `100%` |
+| **MAX-STEM `256`** *(prune dead media/foreign)* | **`256 / 128`** | **`4,949` (`123.7 / L`)** | **`89.7%`** (`98.5%` kept) | **`3.77 bpw`** *(near-base!)* | `75.5%` |
+
+---
+
+## Prerequisites & Hardware Sizing
+
+- **Runtime & Encoder:** [Sushi](https://github.com/sushi-ml) `v1.10.0+` (`sushi` + `bento` + `sushi.metallib`) on Apple Silicon (`M3/M4/M5` Pro/Max/Ultra).
+- **Python:** Python `3.10+`, `numpy` (`httpx` recommended for fast coalesced HTTP-Range fetching; optional `pypdf` for `--docs` PDF profiling).
+
+| Hardware Unified Memory | Recommended `--ram-budget` (GB) | Layout (`--tp-split`) |
+|---|---:|---|
+| 1× 192 GB Mac Studio | `135–145` | *(single-node un-sliced)* |
+| 1× 256 GB Mac Studio | `180–195` | *(single-node un-sliced)* |
+| 3× Macs (`64 + 64 + 48 = 176 GB`) | `128–129` | `--tp-split 7:7:4` *(18 grains)* |
+| 3× Macs (`64 + 64 + 64 = 192 GB`) | `138–142` | `--tp-split 6:6:6` *(18 grains)* |
+| 2× Macs (`96 + 96 = 192 GB`) | `138–142` | `--tp-split 9:9` *(18 grains)* |
 
 ---
 
@@ -45,28 +89,28 @@ git clone https://github.com/your-org/spiky-moe.git
 cd spiky-moe
 pip install -e .
 
-# 1. View all 28 pre-profiled specialties in the Atlas
+# 1. Inspect all 47 pre-profiled specialties in the canonical Atlas
 spiky-moe atlas
 
-# 2. Preview how your specialty resolves (+ related-field halo)
+# 2. Preview specialty resolution + automatic related-field halo
 spiky-moe resolve "immunology, CAR-T, oncology, clinical trials, patent law"
 
-# 3. Run the 3-tier knapsack for your RAM budget (instant, no downloads)
+# 3. Run 3-tier convex knapsack for your RAM budget (instant, zero downloads)
 spiky-moe plan \
-  --specialty "immunology, CAR-T, oncology, clinical trials, patent law" \
+  --specialty "all medicine, all science, patent law" \
   --ram-budget 129
 
-# 4. Build your ready-to-serve Spiky-MoE model (portable single-node OR --tp-split 7:7:4)
+# 4. Build ready-to-serve pack (portable single-node OR --tp-split 7:7:4)
 spiky-moe build \
-  --specialty "immunology, CAR-T, oncology, clinical trials, patent law" \
+  --specialty "all medicine, all science, patent law" \
   --ram-budget 129 \
   --bento /path/to/sushi/zig-out/bin/bento \
   --metallib /path/to/sushi/zig-out/lib/sushi.metallib \
-  --out ~/models/spiky-immuno
+  --out ~/models/spiky-stem
 ```
 
 ### Optional: Profile Your Own Local Papers / Code (`--docs`)
-Apply `patches/sushi_route_profiler.patch` to Sushi v1.10.0, launch Sushi with `SUSHI_PROFILE_EXPERTS=/tmp/usage.bin`, and run:
+Apply `patches/sushi_route_profiler.patch` to Sushi v1.10.0, launch with `SUSHI_PROFILE_EXPERTS=/tmp/usage.bin`, and run:
 
 ```bash
 spiky-moe profile \
@@ -82,13 +126,16 @@ spiky-moe build \
   --out ~/models/spiky-custom
 ```
 
+### Running With a Coding Agent
+This repo includes [AGENTS.md](AGENTS.md) (symlinked to `CLAUDE.md` and `GEMINI.md`). Point Claude Code, Codex, or Antigravity at this directory and tell it your specialty and RAM — it knows the exact workflow, sizing table, and safety guardrails.
+
 ---
 
-## Measured Hardware Results (3-Mac TB5 RDMA Cluster, 176 GB Unified Memory)
+## Measured Hardware Results (3-Mac TB5 RDMA Cluster, 176 GB UMA)
 
-Hardware: `2× M5 Pro 64 GB + 1× M4 Pro 48 GB` (`7:7:4` asymmetric TP over 80 Gbps Thunderbolt 5 RDMA, Sushi v1.10.0, `129.00 GB` routed experts = `384 / 384` experts 100% RAM-resident, `0.00 GB` SSD streaming, `temp=0.0`, `reasoning_effort="off"`):
+Hardware: `2× M5 Pro 64 GB + 1× M4 Pro 48 GB` (`7:7:4` asymmetric TP over 80 Gbps Thunderbolt 5 RDMA, Sushi v1.10.0, `100%` RAM-resident, `0.00 GB` SSD streaming, `temp=0.0`, `reasoning_effort="off"`):
 
-| Benchmark | Uniform `2.7bpw` (186 GB, SSD-streamed) | Generic Web Zipf (`126 GB`, RAM) | **Spiky Domain `4.00 bpw` (`129 GB`, RAM)** | Warm TTFT |
+| Benchmark | Uniform `2.7bpw` (186 GB, SSD) | Generic Web Zipf (`126 GB`, RAM) | **Spiky `384` (`129 GB`, RAM)** | Warm TTFT |
 |---|---:|---:|---:|---:|
 | Code — 3D physics sim (260 tok) | `69.7` *(idle `84.5`)* | `103.6` (`99.6` wall) | **`104.5` (`100.1` wall)** | `119 ms` |
 | Code — lock-free ring buffer (180 tok) | `66.0` *(idle `77.5`)* | `96.6` (`92.0` wall) | **`104.1` (`98.6` wall)** | `106 ms` |
@@ -97,13 +144,12 @@ Hardware: `2× M5 Pro 64 GB + 1× M4 Pro 48 GB` (`7:7:4` asymmetric TP over 80 G
 | Receptor pharmacology (220 tok) | `48.0` | `60.2` (`58.6` wall) | **`65.4` (`63.4` wall)** | `121 ms` |
 | **5-Prompt Average** | **`60.1`** *(idle `~70`)* | **`84.0` (`80.7` wall)** | **`87.3` (`83.6` wall)** | **`109 ms`** |
 
-- **Cold TTFT:** `~1,700 ms → 335–434 ms` (**~4× faster**)
-- **Domain Precision:** `673` experts at bare-model `4.00 bpw` (`39.5%` domain weight) + `616` experts at `2.5–3.5 bpw` (`13.3%` domain weight) → **`2.81 bpw` domain-weighted** (+ `5–6 bpw` trunk, `6 bpw` `lm_head`, `2.7 bpw` DSpark, full Engram).
-- **Bonus speculative speedup:** Spiky `129 GB` ran **faster** than generic `126 GB` Zipf (`87.3` vs `84.0 tok/s`) because higher-precision `4.00 bpw` domain experts agree better with DSpark draft tokens.
+- **Cold TTFT:** `~1,700 ms → 335–434 ms` (**~4× faster**).
+- **Bonus speculative speedup:** Higher-precision `4.00 bpw` domain experts agree better with DSpark draft tokens, lifting decode speed (`84.0 → 87.3 tok/s` avg, `+8.7%` on pharmacology).
 
 ---
 
-## Included 47-Specialty Atlas
+## Included 47-Specialty Canonical Atlas (`1.28 MB`)
 
 | Category | Specialties |
 |---|---|
@@ -117,6 +163,22 @@ Hardware: `2× M5 Pro 64 GB + 1× M4 Pro 48 GB` (`7:7:4` asymmetric TP over 80 G
 
 ---
 
-## License
+## Troubleshooting & Hard Invariants
 
-MIT License. Built on [Sushi](https://github.com/sushi-ml) STQ (`pair1-w16-v1`) and compatible with `DeepSeek-V4.1-Flash-1214` checkpoints.
+- **`Exl3TrellisGeometry` on load:** Ensure `config.json` has `"expert_quant": {"k": 4, ...}` (any `n=64` group requires `k=4`) and `"n_routed_experts"` matches the exact per-layer expert count (`384` or pruned multiple of `8`, e.g. `256`).
+- **Metal OOM during warmup on tight RAM:** Pass `--prefill-chunk-max 512` (instead of `2048`) to cap transient Metal scratch buffers.
+- **Verify zero SSD streaming:** Server startup logs must show `every routed expert resident`, `workspace 0.000 GB, bounce 0.000 GB`, and `routes read no SSD`.
+
+---
+
+## Citation & License
+
+MIT License. Compatible with [Sushi](https://github.com/sushi-ml) STQ (`pair1-w16-v1`) and `DeepSeek-V4.1-Flash-1214` checkpoints.
+
+```bibtex
+@software{spiky_moe_2026,
+  title  = {Spiky-MoE: Router-Guided Domain-Targeted Mixed-Precision MoE Quantization},
+  year   = {2026},
+  url    = {https://github.com/your-org/spiky-moe}
+}
+```
