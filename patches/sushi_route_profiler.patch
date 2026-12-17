@@ -1,0 +1,72 @@
+--- src/dsv41/dsv41_moe.zig.bak-pre-profiler	2026-12-16 18:34:33
++++ src/dsv41/dsv41_moe.zig	2026-12-16 18:34:33
+@@ -353,8 +353,61 @@
+         try t.put("route_idx_{d}", .{li}, r.idx);
+     }
+ }
++
++/// `SUSHI_PROFILE_EXPERTS=<path>`: accumulates per-layer routed expert counts and router-weight sums
++/// across all 40 layers (zero overhead when unset) and dumps raw [40][384]u64 + [40][384]f64 + [40]u64 at layer 39.
++const RouteProfiler = struct {
++    var cached_path: ?(?[*:0]const u8) = null;
++    var counts: [40][384]u64 = @splat(@splat(0));
++    var wts_sum: [40][384]f64 = @splat(@splat(0));
++    var tokens_seen: [40]u64 = @splat(0);
++
++    fn path() ?[*:0]const u8 {
++        if (cached_path) |p_out| return p_out;
++        const raw = std.c.getenv("SUSHI_PROFILE_EXPERTS");
++        const p_out: ?[*:0]const u8 = if (raw) |r| (if (r[0] != 0) r else null) else null;
++        cached_path = p_out;
++        return p_out;
++    }
++
++    fn record(sc: *Scope, li: usize, r: kernels.Routes) void {
++        const out_path = path() orelse return;
++        if (li >= 40 or plan_api.session.mode == .dry) return;
++        const idx = sc.astype(r.idx, .int32) catch return;
++        const wts = sc.astype(r.wts, .float32) catch return;
++        mlx.check(mlx.mlx_array_eval(idx)) catch return;
++        mlx.check(mlx.mlx_array_eval(wts)) catch return;
++        const n_rows = dim(idx, 0);
++        const k = dim(idx, 1);
++        const n = n_rows * k;
++        const idp = mlx.mlx_array_data_int32(idx) orelse return;
++        const wtp = mlx.mlx_array_data_float32(wts) orelse return;
++        for (0..n) |i| {
++            const e = idp[i];
++            if (e >= 0 and e < 384) {
++                const eu: usize = @intCast(e);
++                counts[li][eu] += 1;
++                wts_sum[li][eu] += @as(f64, @floatCast(wtp[i]));
++            }
++        }
++        tokens_seen[li] += n_rows;
++        if (li == 39) {
++            const fd = std.c.open(out_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
++            if (fd >= 0) {
++                defer _ = std.c.close(fd);
++                const c_bytes = std.mem.sliceAsBytes(&counts);
++                const w_bytes = std.mem.sliceAsBytes(&wts_sum);
++                const t_bytes = std.mem.sliceAsBytes(&tokens_seen);
++                _ = std.c.write(fd, c_bytes.ptr, c_bytes.len);
++                _ = std.c.write(fd, w_bytes.ptr, w_bytes.len);
++                _ = std.c.write(fd, t_bytes.ptr, t_bytes.len);
++            }
++        }
++    }
++};
+ 
+ fn tapRoutes(sc: *Scope, ctx: MoeCtx, li: usize, r: kernels.Routes) !void {
++    RouteProfiler.record(sc, li, r);
+     if (ctx.tap) |t| try t.routes(t.ctx, li, try sc.astype(r.idx, .int32), try sc.astype(r.wts, .float32));
+ }
+ 
+@@ -435,6 +488,7 @@
+         eps,
+         map,
+     );
++    RouteProfiler.record(sc, li, sfi.routes);
+     return .{
+         .x1 = sfi.x1,
+         .h2 = sfi.h2,

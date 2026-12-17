@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "spiky-moe"
+version = "0.1.0"
+description = "One-command domain-targeted mixed-precision MoE quantizer — make 552B+ models spiky on your exact specialty and related fields."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.10"
+dependencies = [
+    "numpy>=1.24",
+]
+
+[project.scripts]
+spiky-moe = "spiky_moe.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["spiky_moe*"]
+
+[tool.setuptools.package-data]
+spiky_moe = ["../atlas/*.json.gz"]
