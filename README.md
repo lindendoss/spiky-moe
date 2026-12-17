@@ -1,6 +1,12 @@
-# Spiky-MoE
+<p align="center">
+  <img src="assets/spiky-moe-logo.png" alt="Spiky-MoE Logo" width="180" />
+</p>
 
-**One-line Researcher Onboarding & Domain-Targeted Mixed-Precision MoE Quantization — pack near-uncompressed `4.00 bpw` Medicine, Science, Law, and Finance into desktop RAM at `82–105+ tok/s` (`0` SSD reads).**
+<h1 align="center">Spiky-MoE</h1>
+
+<p align="center">
+  <strong>One-line Researcher Onboarding &amp; Domain-Targeted Mixed-Precision MoE Quantization — pack near-uncompressed <code>4.00 bpw</code> Medicine, Science, Law, and Finance into desktop RAM at <code>82–105+ tok/s</code> (<code>0</code> SSD reads).</strong>
+</p>
 
 ### One-Line Researcher Onboarding (Pick Expertise + Model Size + Multi-Device Split)
 ```bash

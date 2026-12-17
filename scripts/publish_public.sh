@@ -70,6 +70,8 @@ api.upload_file(path_or_fileobj=str(root / "LICENSE"), path_in_repo="LICENSE", r
 api.upload_file(path_or_fileobj=str(root / "onboard.sh"), path_in_repo="onboard.sh", repo_id=repo_id, repo_type="dataset")
 api.upload_folder(folder_path=str(root / "atlas"), path_in_repo="atlas", repo_id=repo_id, repo_type="dataset")
 api.upload_folder(folder_path=str(root / "presets"), path_in_repo="presets", repo_id=repo_id, repo_type="dataset")
+if (root / "assets").is_dir():
+    api.upload_folder(folder_path=str(root / "assets"), path_in_repo="assets", repo_id=repo_id, repo_type="dataset")
 print(f"HUGGINGFACE_PUBLISHED_OK: https://huggingface.co/datasets/{repo_id}")
 PY
 

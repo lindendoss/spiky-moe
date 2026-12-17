@@ -19,6 +19,10 @@ size_categories:
   - 1K<n<10K
 ---
 
+<p align="center">
+  <img src="assets/spiky-moe-logo.png" alt="Spiky-MoE Logo" width="180" />
+</p>
+
 # Spiky-MoE: 47-Specialty Canonical Expert Atlas (`DeepSeek-V4.1-Flash-1214`)
 
 > **Make a 552B frontier MoE model *spiky* on your exact scientific, medical, engineering, legal, or financial specialty — keeping full bare-model `4.00 bpw` precision inside your fields while fitting 100% RAM-resident in `128.9 GB` at `82–105+ tok/s` (`0` SSD reads).**
