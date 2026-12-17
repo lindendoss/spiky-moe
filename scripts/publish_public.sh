@@ -17,8 +17,17 @@ fi
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-# 1. Replace placeholder handle in onboard.sh and huggingface/README.md
-sed -i "" "s|<GITHUB_HANDLE>|$GH_USER|g; s|<YOUR_HANDLE>|$GH_USER|g; s|https://github.com/spiky-moe/spiky-moe.git|https://github.com/$GH_USER/$REPO_NAME.git|g" onboard.sh huggingface/README.md README.md 2>/dev/null || true
+# 1. Replace placeholder handles in onboard.sh, README.md, and huggingface/README.md
+sed -i "" \
+  -e "s|<GITHUB_HANDLE>/spiky-moe|$GH_USER/$REPO_NAME|g" \
+  -e "s|<YOUR_HANDLE>/spiky-moe|$GH_USER/$REPO_NAME|g" \
+  -e "s|your-org/spiky-moe|$GH_USER/$REPO_NAME|g" \
+  -e "s|<GITHUB_HANDLE>|$GH_USER|g" \
+  -e "s|<YOUR_HANDLE>|$GH_USER|g" \
+  -e "s|<HF_HANDLE>/spiky-moe-atlas|$HF_USER/$HF_REPO_NAME|g" \
+  -e "s|<HF_HANDLE>|$HF_USER|g" \
+  -e "s|https://github.com/spiky-moe/spiky-moe.git|https://github.com/$GH_USER/$REPO_NAME.git|g" \
+  onboard.sh huggingface/README.md README.md 2>/dev/null || true
 if ! git diff --quiet; then
   git add onboard.sh huggingface/README.md README.md
   git commit -m "Configure public GitHub ($GH_USER/$REPO_NAME) and Hugging Face ($HF_USER/$HF_REPO_NAME) links"

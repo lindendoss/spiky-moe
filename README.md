@@ -15,7 +15,7 @@ spiky-moe onboard \
   --yes
 ```
 
-> **Pure FP8 / Zero-Encoding Users (Sushi SSD-Streaming or STBLarge `04-usage-split`):** Drop any pre-built [`presets/*/expert_usage.json`](presets/) straight into your model folder to pin your specialty's hot experts in head-node RAM with zero re-encoding.
+> **Pure FP8 / Zero-Encoding Users (Sushi SSD-Streaming or STBLarge `04-usage-split`):** Drop any pre-built [`presets/*/expert_usage.json`](presets/) straight into your model folder (or pull directly from Hugging Face: [`huggingface.co/datasets/<HF_HANDLE>/spiky-moe-atlas`](https://huggingface.co/datasets/<HF_HANDLE>/spiky-moe-atlas)) to pin your specialty's hot experts in head-node RAM with zero re-encoding.
 
 ---
 
