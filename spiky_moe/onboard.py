@@ -70,8 +70,18 @@ EXPERTISE_PRESETS: list[tuple[str, str, str]] = [
 
 
 def detect_local_hardware() -> dict[str, Any]:
-    """Detect local RAM (GB) and Apple Silicon chip cleanly without external dependencies."""
+    """Detect local RAM (GB), Apple Silicon chip, and LIVE free GPU/wired headroom.
+
+    Inspired by local-ai-registry's measured MemAvailable rule: reports both nominal RAM
+    and live (iogpu.wired_limit_mb - AGXAccelerator In-use memory) on macOS so multi-Mac
+    and single-Mac packs never hit SsdBudgetExceedsWiredLimit due to background GPU floors.
+    """
+    import re as _re
+
     ram_gb = 64.0
+    wired_limit_gb: float | None = None
+    gpu_in_use_gb: float | None = None
+    free_gpu_gb: float | None = None
     chip = platform.processor() or platform.machine()
     sysname = platform.system()
     if sysname == "Darwin":
@@ -84,15 +94,36 @@ def detect_local_hardware() -> dict[str, Any]:
             chip = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
         except Exception:
             pass
+        try:
+            w_mb = int(subprocess.check_output(["sysctl", "-n", "iogpu.wired_limit_mb"], text=True).strip())
+            wired_limit_gb = round((w_mb / 1024.0) if w_mb > 0 else ram_gb * 0.75, 1)
+        except Exception:
+            wired_limit_gb = round(ram_gb * 0.75, 1)
+        try:
+            io_out = subprocess.check_output(["ioreg", "-r", "-c", "AGXAccelerator"], text=True, timeout=3)
+            m = _re.search(r'"In use system memory"=(\d+)', io_out)
+            if m:
+                gpu_in_use_gb = round(int(m.group(1)) / (1024 ** 3), 2)
+                free_gpu_gb = round(max(0.0, wired_limit_gb - gpu_in_use_gb), 2)
+        except Exception:
+            pass
     elif sysname == "Linux":
         try:
             for ln in Path("/proc/meminfo").read_text().splitlines():
                 if ln.startswith("MemTotal:"):
                     ram_gb = round(int(ln.split()[1]) / (1024 ** 2), 1)
-                    break
+                elif ln.startswith("MemAvailable:"):
+                    free_gpu_gb = round(int(ln.split()[1]) / (1024 ** 2), 1)
         except Exception:
             pass
-    return {"os": sysname, "chip": chip, "ram_gb": ram_gb}
+    return {
+        "os": sysname,
+        "chip": chip,
+        "ram_gb": ram_gb,
+        "wired_limit_gb": wired_limit_gb,
+        "gpu_in_use_gb": gpu_in_use_gb,
+        "free_gpu_gb": free_gpu_gb,
+    }
 
 
 def compute_optimal_18grain_split(device_rams_gb: list[float]) -> tuple[list[int], list[float], float]:
@@ -165,6 +196,12 @@ def run_onboarding(args) -> dict[str, Any]:
     print("  SPIKY-MOE RESEARCHER ONBOARDING — 552B Frontier AI on Your Desk")
     print("=" * 68)
     print(f"  Detected hardware: {hw['chip']} ({hw['ram_gb']:.0f} GB unified RAM, {hw['os']})")
+    if hw.get("free_gpu_gb") is not None:
+        w_str = f" / {hw['wired_limit_gb']:.1f} GB wired limit" if hw.get("wired_limit_gb") else ""
+        u_str = f" ({hw['gpu_in_use_gb']:.1f} GB in use)" if hw.get("gpu_in_use_gb") is not None else ""
+        print(f"  Live GPU headroom: {hw['free_gpu_gb']:.1f} GB free{w_str}{u_str}")
+        if hw.get("gpu_in_use_gb") is not None and hw["gpu_in_use_gb"] >= 8.0:
+            print("  [!] Note: Another process holds >=8 GB of GPU memory right now — budget off live free GPU headroom.")
     print(f"  Canonical Atlas:   {atlas['model']} ({len(atlas['specialties'])} specialties)")
 
     # 1. Expertise Selection
