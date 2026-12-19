@@ -1,0 +1,2620 @@
+diff --git a/build.zig b/build.zig
+index d4b8b6d..72d7442 100644
+--- a/build.zig
++++ b/build.zig
+@@ -153,6 +153,8 @@ pub fn build(b: *std.Build) void {
+     metallib_step.dependOn(&install_manifest.step);
+ 
+     b.installArtifact(exe);
++    const exe_only_step = b.step("sushi-exe", "Build and install only zig-out/bin/sushi (reusing prebuilt metallibs)");
++    exe_only_step.dependOn(&b.addInstallArtifact(exe, .{}).step);
+     b.installArtifact(addSushibar(b, target, optimize, strip, macos_sdk_frameworks));
+ 
+     // mlx-serve's engine table (`src/engine_dylib.zig`): the serve path of `sushi`, linking no MLX.
+diff --git a/src/arch/flags.zig b/src/arch/flags.zig
+index 1877ba1..3df3a05 100644
+--- a/src/arch/flags.zig
++++ b/src/arch/flags.zig
+@@ -340,6 +340,7 @@ const cooler_refused = [_]struct { field: []const u8, flag: []const u8, why: []c
+ 
+ fn coolerRefusal(comptime t: registry.Tag, config: *const model.ModelConfig, use: LaunchFlagUse) ?[]const u8 {
+     if (!@import("../cooler_side.zig").onEngine(config)) return null;
++    if (comptime std.mem.eql(u8, @tagName(t), "mistral5")) return null;
+     const back = comptime if (arch_config.coolerOptOut(t)) |o| ", or pass " ++ o.flag else "";
+     inline for (cooler_refused) |r| if (@field(use, r.field)) return r.flag ++ " is not served on Sushi Cooler: " ++ r.why ++ "; drop the flag" ++ back;
+     return null;
+diff --git a/src/dflash.zig b/src/dflash.zig
+index 850e41d..e09fbbc 100644
+--- a/src/dflash.zig
++++ b/src/dflash.zig
+@@ -79,11 +79,20 @@ pub const DflashConfig = struct {
+     /// scale is load-bearing there. 0 cap / 1.0 multiplier = no transform.
+     logit_softcap: f32 = 0,
+     output_multiplier: f32 = 1.0,
++    /// Bitmask of assistant layer indices that omit RoPE (NoPE, e.g. Mistral-5 DFlash2 `no_rope_layers: [4]`).
++    no_rope_layers_mask: u64 = 0,
++    /// True when the assistant checkpoint uses causal intra-block attention (e.g. Qwen4-35B-A3B DFlash2).
++    is_causal: bool = false,
+ 
+     pub fn isDflash2(self: *const DflashConfig) bool {
+         return self.selector_rank > 0 or self.conv_kernel_size > 0;
+     }
+ 
++    pub fn usesRope(self: *const DflashConfig, layer_idx: usize) bool {
++        if (layer_idx >= 64) return true;
++        return ((self.no_rope_layers_mask >> @intCast(layer_idx)) & 1) == 0;
++    }
++
+     pub fn deinit(self: *DflashConfig, allocator: std.mem.Allocator) void {
+         allocator.free(self.layer_types);
+         allocator.free(self.target_layer_ids);
+@@ -200,11 +209,9 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
+     if (block_size < 2) return error.InvalidDflashBlockSize;
+     const mask_token_id: u32 = try jsonU32(contract.get("mask_token_id").?);
+ 
+-    // Our block forward is bidirectional-only (v1 parity-pinned); the z-lab
+-    // reference defaults sliding layers CAUSAL inside the block. DFlash2
+-    // ships an explicit false — a true must refuse, not silently mis-attend.
++    var is_causal = false;
+     if (root.get("is_causal")) |ic| {
+-        if (ic == .bool and ic.bool) return error.DflashCausalBlockUnsupported;
++        if (ic == .bool and ic.bool) is_causal = true;
+     }
+ 
+     const selector_rank: u32 = if (contract.get("selector_rank")) |v| try jsonU32(v) else 0;
+@@ -265,6 +272,16 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
+         if (layer_types[i] == .sliding_attention and sliding == 0) return error.IncompleteDflashConfig;
+     }
+ 
++    var no_rope_layers_mask: u64 = 0;
++    if (root.get("no_rope_layers") orelse contract.get("no_rope_layers")) |nr| {
++        if (nr == .array) {
++            for (nr.array.items) |elem| {
++                const idx = try jsonU32(elem);
++                if (idx < 64) no_rope_layers_mask |= (@as(u64, 1) << @intCast(idx));
++            }
++        }
++    }
++
+     return DflashConfig{
+         .hidden_size = hidden_size,
+         .num_hidden_layers = num_layers,
+@@ -285,6 +302,8 @@ pub fn parseConfigFromJson(allocator: std.mem.Allocator, content: []const u8) !D
+         .conv_group_size = conv_group_size,
+         .logit_softcap = logit_softcap,
+         .output_multiplier = output_multiplier,
++        .no_rope_layers_mask = no_rope_layers_mask,
++        .is_causal = is_causal,
+     };
+ }
+ 
+@@ -1161,13 +1180,14 @@ fn buildBlockMask(
+     anchor_pos: usize,
+     q_len: u32,
+     window: u32,
++    is_causal: bool,
+     s: mlx.mlx_stream,
+ ) !?mlx.mlx_array {
+-    if (layer_type == .full_attention) return null;
+-    std.debug.assert(q_len <= window);
+-    // No context row falls outside the LAST query's back-window → nothing masked.
++    if (layer_type == .full_attention and !is_causal) return null;
++    if (layer_type == .sliding_attention) std.debug.assert(q_len <= window);
++    // No context row falls outside the LAST query's back-window and not causal → nothing masked.
+     const max_dist = anchor_pos + q_len - 1 - base_pos;
+-    if (max_dist < window) return null;
++    if (!is_causal and max_dist < window) return null;
+ 
+     // Absolute key positions: [ctx…, block…].
+     const kv_len = ctx_len + q_len;
+@@ -1194,18 +1214,36 @@ fn buildBlockMask(
+     const q_shape = [_]c_int{ @intCast(q_len), 1 };
+     try mlx.check(mlx.mlx_reshape(&q_col, q_abs, &q_shape, 2, s));
+ 
+-    // diff = q - k; allowed iff |diff| < window.
++    // diff = q - k; bidirectional sliding: |diff| < window; causal: 0 <= diff (< window if sliding).
+     var diff = mlx.mlx_array_new();
+     defer _ = mlx.mlx_array_free(diff);
+     try mlx.check(mlx.mlx_subtract(&diff, q_col, k_abs, s));
+-    var abs_diff = mlx.mlx_array_new();
+-    defer _ = mlx.mlx_array_free(abs_diff);
+-    try mlx.check(mlx.mlx_abs(&abs_diff, diff, s));
+-    const win_arr = try mlx.newFloat(@floatFromInt(window));
+-    defer _ = mlx.mlx_array_free(win_arr);
+     var allowed = mlx.mlx_array_new();
+     defer _ = mlx.mlx_array_free(allowed);
+-    try mlx.check(mlx.mlx_less(&allowed, abs_diff, win_arr, s));
++    if (is_causal) {
++        const zero_c = try mlx.newFloat(0.0);
++        defer _ = mlx.mlx_array_free(zero_c);
++        var ge_zero = mlx.mlx_array_new();
++        defer _ = mlx.mlx_array_free(ge_zero);
++        try mlx.check(mlx.mlx_greater_equal(&ge_zero, diff, zero_c, s));
++        if (layer_type == .sliding_attention) {
++            const win_arr = try mlx.newFloat(@floatFromInt(window));
++            defer _ = mlx.mlx_array_free(win_arr);
++            var lt_win = mlx.mlx_array_new();
++            defer _ = mlx.mlx_array_free(lt_win);
++            try mlx.check(mlx.mlx_less(&lt_win, diff, win_arr, s));
++            try mlx.check(mlx.mlx_logical_and(&allowed, ge_zero, lt_win, s));
++        } else {
++            try mlx.check(mlx.mlx_array_set(&allowed, ge_zero));
++        }
++    } else {
++        var abs_diff = mlx.mlx_array_new();
++        defer _ = mlx.mlx_array_free(abs_diff);
++        try mlx.check(mlx.mlx_abs(&abs_diff, diff, s));
++        const win_arr = try mlx.newFloat(@floatFromInt(window));
++        defer _ = mlx.mlx_array_free(win_arr);
++        try mlx.check(mlx.mlx_less(&allowed, abs_diff, win_arr, s));
++    }
+ 
+     const zero = try mlx.newFloat(0.0);
+     defer _ = mlx.mlx_array_free(zero);
+@@ -1266,6 +1304,8 @@ pub fn groupedDynConvReference(
+ 
+     var tap: usize = 0;
+     while (tap < ksize) : (tap += 1) {
++        // When tap >= len, right-shifting by `tap` fills the entire block with zeros.
++        if (tap >= @as(usize, @intCast(len))) break;
+         // values = hidden shifted right by `tap`, zero-padded at the front.
+         var values = mlx.mlx_array_new();
+         defer _ = mlx.mlx_array_free(values);
+@@ -1500,11 +1540,17 @@ pub fn selectPath(
+         const stop = [_]c_int{ 1, @intCast(m), vocab };
+         const strides = [_]c_int{ 1, 1, 1 };
+         try mlx.check(mlx.mlx_slice(&cands_raw, part, &start, 3, &stop, 3, &strides, 3, s));
+-        try mlx.check(mlx.mlx_astype(&cands_i32, cands_raw, .int32, s));
++        var cands_cast = mlx.mlx_array_new();
++        defer _ = mlx.mlx_array_free(cands_cast);
++        try mlx.check(mlx.mlx_astype(&cands_cast, cands_raw, .int32, s));
++        try mlx.check(mlx.mlx_contiguous(&cands_i32, cands_cast, false, s));
+         var unary = mlx.mlx_array_new();
+         defer _ = mlx.mlx_array_free(unary);
+         try mlx.check(mlx.mlx_take_along_axis(&unary, draft_logits, cands_i32, 2, s));
+-        try mlx.check(mlx.mlx_astype(&unary_f32, unary, .float32, s));
++        var unary_cast = mlx.mlx_array_new();
++        defer _ = mlx.mlx_array_free(unary_cast);
++        try mlx.check(mlx.mlx_astype(&unary_cast, unary, .float32, s));
++        try mlx.check(mlx.mlx_contiguous(&unary_f32, unary_cast, false, s));
+     }
+ 
+     // ── Hidden projection over the draft rows ──
+@@ -1750,7 +1796,7 @@ pub fn appendContext(
+     defer _ = mlx.mlx_array_free(enc);
+ 
+     for (model.layers, 0..) |*lw, li| {
+-        const k = try projectHeads(enc, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, first_pos, true, s);
++        const k = try projectHeads(enc, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, first_pos, cfg.usesRope(li), s);
+         defer _ = mlx.mlx_array_free(k);
+         const v = try projectHeadsNoNorm(enc, &lw.v, cfg.num_key_value_heads, cfg.head_dim, s);
+         defer _ = mlx.mlx_array_free(v);
+@@ -1858,14 +1904,14 @@ var tail_mask_shape: [4]usize = .{ 0, 0, 0, 0 };
+ /// The sliding mask depends only on positions relative to the first context key (`relative` is
+ /// the anchor's), so one evaluated copy serves every draft of that geometry; the caller owns the
+ /// returned reference.
+-fn tailMask(q_len: u32, ctx_len: usize, relative: usize, window: u32, s: mlx.mlx_stream) !?mlx.mlx_array {
+-    if (relative + q_len - 1 < window) return null;
+-    if (mlx.engine.isStream(s) and mlx.engine.planActive()) {
+-        return buildBlockMask(.sliding_attention, 0, ctx_len, relative, q_len, window, s);
++fn tailMask(q_len: u32, ctx_len: usize, relative: usize, window: u32, is_causal: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
++    if (!is_causal and relative + q_len - 1 < window) return null;
++    if (is_causal or (mlx.engine.isStream(s) and mlx.engine.planActive())) {
++        return buildBlockMask(.sliding_attention, 0, ctx_len, relative, q_len, window, is_causal, s);
+     }
+     const shape = [4]usize{ q_len, ctx_len, relative, window };
+     if (tail_mask == null or !std.mem.eql(usize, &shape, &tail_mask_shape)) {
+-        const built = (try buildBlockMask(.sliding_attention, 0, ctx_len, relative, q_len, window, s)) orelse return null;
++        const built = (try buildBlockMask(.sliding_attention, 0, ctx_len, relative, q_len, window, false, s)) orelse return null;
+         errdefer _ = mlx.mlx_array_free(built);
+         try mlx.check(mlx.mlx_array_eval(built));
+         if (tail_mask) |old| _ = mlx.mlx_array_free(old);
+@@ -1901,11 +1947,21 @@ fn forwardBlockMode(model: *const DflashModel, ctx: *DflashCtx, noise_embeds: ml
+     };
+     for (model.layers) |layer| if (layer.layer_type == .sliding_attention) {
+         sliding_mask = if (model.sliding_serving)
+-            try tailMask(q_len, tail_len, anchor_pos - (ctx.base_pos + dropped), cfg.sliding_window, s)
++            try tailMask(q_len, tail_len, anchor_pos - (ctx.base_pos + dropped), cfg.sliding_window, cfg.is_causal, s)
+         else
+-            try buildBlockMask(.sliding_attention, ctx.base_pos + dropped, tail_len, anchor_pos, q_len, cfg.sliding_window, s);
++            try buildBlockMask(.sliding_attention, ctx.base_pos + dropped, tail_len, anchor_pos, q_len, cfg.sliding_window, cfg.is_causal, s);
+         break;
+     };
++    var full_causal_mask: ?mlx.mlx_array = null;
++    defer if (full_causal_mask) |mask| {
++        _ = mlx.mlx_array_free(mask);
++    };
++    if (cfg.is_causal) {
++        for (model.layers) |layer| if (layer.layer_type == .full_attention) {
++            full_causal_mask = try buildBlockMask(.full_attention, ctx.base_pos + dropped, tail_len, anchor_pos, q_len, cfg.sliding_window, true, s);
++            break;
++        };
++    }
+     const attn_scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(cfg.head_dim)));
+     const perm_back = [_]c_int{ 0, 2, 1, 3 };
+     const none_mask = mlx.mlx_array_new();
+@@ -1937,9 +1993,10 @@ fn forwardBlockMode(model: *const DflashModel, ctx: *DflashCtx, noise_embeds: ml
+         const attn_in = if (attn_prep) |*cp| cp.hidden else normed;
+ 
+         const query_in = if (rows < q_len_c) try tail_ops.slice(attn_in, 1, 0, rows) else attn_in;
+-        const q = try projectHeads(query_in, &lw.q, lw.q_norm, cfg.num_attention_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, s);
++        const use_rope = cfg.usesRope(li);
++        const q = try projectHeads(query_in, &lw.q, lw.q_norm, cfg.num_attention_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, use_rope, s);
+         defer _ = mlx.mlx_array_free(q);
+-        const bk = try projectHeads(attn_in, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, true, s);
++        const bk = try projectHeads(attn_in, &lw.k, lw.k_norm, cfg.num_key_value_heads, cfg.head_dim, cfg.rms_norm_eps, cfg.rope_theta, anchor_pos, use_rope, s);
+         defer _ = mlx.mlx_array_free(bk);
+         const bv = try projectHeadsNoNorm(attn_in, &lw.v, cfg.num_key_value_heads, cfg.head_dim, s);
+         defer _ = mlx.mlx_array_free(bv);
+@@ -1951,7 +2008,7 @@ fn forwardBlockMode(model: *const DflashModel, ctx: *DflashCtx, noise_embeds: ml
+             break :blk trunk.DenseKVView{ .k = try tail_ops.concat(&.{ k, bk }, 2), .v = try tail_ops.concat(&.{ v, bv }, 2), .owned = false };
+         } else try ctx.cache.update(@intCast(li), bk, bv, s, 0);
+ 
+-        const full_mask = if (lw.layer_type == .sliding_attention) sliding_mask else null;
++        const full_mask = if (lw.layer_type == .sliding_attention) sliding_mask else full_causal_mask;
+         const mask = if (full_mask) |m| (if (rows < q_len_c) try tail_ops.slice(m, 2, 0, rows) else m) else null;
+ 
+         var attn_out = mlx.mlx_array_new();
+diff --git a/src/dflash_conv.zig b/src/dflash_conv.zig
+index 4b38c27..ddcdf2e 100644
+--- a/src/dflash_conv.zig
++++ b/src/dflash_conv.zig
+@@ -26,26 +26,75 @@ pub const SOURCE_ADD = BODY ++ "y[i]=bfloat(float(residual[row*residual_strides[
+ var kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
+ const Key = struct { len: c_int, hidden: c_int, group: c_int };
+ const Config = struct { key: Key, value: mlx.mlx_fast_metal_kernel_config };
+-var configs: [16]?Config = @splat(null);
++var configs: [32]?Config = @splat(null);
+ 
+ pub fn apply(s: mlx.mlx_stream, hidden: Arr, dynamic: Arr, base: Arr, group_size: u32) !?Arr {
+-    return run(s, hidden, dynamic, base, group_size, null);
++    return runDispatch(s, hidden, dynamic, base, group_size, null);
+ }
+ 
+-/// `residual + conv(hidden)` in one dispatch, bit for bit the convolution then MLX's add.
++/// `residual + conv(hidden)` in one dispatch (2-tap) or two fused two-tap dispatches (4-tap).
+ pub fn applyAdd(s: mlx.mlx_stream, hidden: Arr, dynamic: Arr, base: Arr, group_size: u32, residual: Arr) !?Arr {
+     if (residual.ctx == null or mlx.mlx_array_dtype(residual) != .bfloat16 or !std.mem.eql(c_int, mlx.getShape(residual), mlx.getShape(hidden))) return null;
+-    return run(s, hidden, dynamic, base, group_size, residual);
++    return runDispatch(s, hidden, dynamic, base, group_size, residual);
+ }
+ 
+-fn run(s: mlx.mlx_stream, hidden: Arr, dynamic: Arr, base: Arr, group_size: u32, residual: ?Arr) !?Arr {
++fn runDispatch(s: mlx.mlx_stream, hidden: Arr, dynamic: Arr, base: Arr, group_size: u32, residual: ?Arr) !?Arr {
+     if (!mlx.streamIsGpu(s) or group_size == 0) return null;
+     for ([_]Arr{ hidden, dynamic, base }) |a| if (a.ctx == null or mlx.mlx_array_dtype(a) != .bfloat16) return null;
+     const shape = mlx.getShape(hidden);
+-    if (shape.len != 3 or shape[0] != 1 or shape[1] < 1 or shape[1] > 8 or shape[2] < 1 or shape[2] > 4096 or group_size > @as(u32, @intCast(shape[2]))) return null;
++    if (shape.len != 3 or shape[0] != 1 or shape[1] < 1 or shape[1] > 32 or shape[2] < 1 or shape[2] > 4096 or group_size > @as(u32, @intCast(shape[2]))) return null;
+     const group: c_int = @intCast(group_size);
+-    if (@mod(shape[2], group) != 0 or !std.mem.eql(c_int, mlx.getShape(dynamic), &.{ 1, shape[1], 2, @divExact(shape[2], group) }) or
+-        !std.mem.eql(c_int, mlx.getShape(base), &.{ 2, shape[2] })) return null;
++    const bsh = mlx.getShape(base);
++    if (bsh.len != 2 or bsh[1] != shape[2] or @mod(shape[2], group) != 0) return null;
++    const ksize = bsh[0];
++    const n_groups = @divExact(shape[2], group);
++    if (!std.mem.eql(c_int, mlx.getShape(dynamic), &.{ 1, shape[1], ksize, n_groups })) return null;
++
++    if (ksize == 2) {
++        return runTwoTap(s, hidden, dynamic, base, group, residual);
++    }
++    if (ksize == 4) {
++        // Compose exact 4-tap conv from two precompiled `sushi_dflash_two_tap_bf16[_add]` dispatches:
++        // pass 1: taps (0, 1) (+ residual if any)
++        var dyn01 = mlx.mlx_array_new();
++        defer _ = mlx.mlx_array_free(dyn01);
++        try mlx.check(mlx.mlx_slice(&dyn01, dynamic, &.{ 0, 0, 0, 0 }, 4, &.{ 1, shape[1], 2, n_groups }, 4, &.{ 1, 1, 1, 1 }, 4, s));
++        var base01 = mlx.mlx_array_new();
++        defer _ = mlx.mlx_array_free(base01);
++        try mlx.check(mlx.mlx_slice(&base01, base, &.{ 0, 0 }, 2, &.{ 2, shape[2] }, 2, &.{ 1, 1 }, 2, s));
++        const y01 = (try runTwoTap(s, hidden, dyn01, base01, group, residual)) orelse return null;
++        if (shape[1] <= 2) return y01;
++        defer _ = mlx.mlx_array_free(y01);
++
++        // pass 2: taps (2, 3) on right-shifted hidden [0, 0, hidden[0..len-2]] fused with `+ y01`
++        var pad = mlx.mlx_array_new();
++        defer _ = mlx.mlx_array_free(pad);
++        try mlx.check(mlx.mlx_zeros(&pad, &.{ 1, 2, shape[2] }, 3, .bfloat16, s));
++        var head = mlx.mlx_array_new();
++        defer _ = mlx.mlx_array_free(head);
++        try mlx.check(mlx.mlx_slice(&head, hidden, &.{ 0, 0, 0 }, 3, &.{ 1, shape[1] - 2, shape[2] }, 3, &.{ 1, 1, 1 }, 3, s));
++        var shifted = mlx.mlx_array_new();
++        defer _ = mlx.mlx_array_free(shifted);
++        {
++            const vec = mlx.mlx_vector_array_new();
++            defer _ = mlx.mlx_vector_array_free(vec);
++            _ = mlx.mlx_vector_array_append_value(vec, pad);
++            _ = mlx.mlx_vector_array_append_value(vec, head);
++            try mlx.check(mlx.mlx_concatenate_axis(&shifted, vec, 1, s));
++        }
++        var dyn23 = mlx.mlx_array_new();
++        defer _ = mlx.mlx_array_free(dyn23);
++        try mlx.check(mlx.mlx_slice(&dyn23, dynamic, &.{ 0, 0, 2, 0 }, 4, &.{ 1, shape[1], 4, n_groups }, 4, &.{ 1, 1, 1, 1 }, 4, s));
++        var base23 = mlx.mlx_array_new();
++        defer _ = mlx.mlx_array_free(base23);
++        try mlx.check(mlx.mlx_slice(&base23, base, &.{ 2, 0 }, 2, &.{ 4, shape[2] }, 2, &.{ 1, 1 }, 2, s));
++        return runTwoTap(s, shifted, dyn23, base23, group, y01);
++    }
++    return null;
++}
++
++fn runTwoTap(s: mlx.mlx_stream, hidden: Arr, dynamic: Arr, base: Arr, group: c_int, residual: ?Arr) !?Arr {
++    const shape = mlx.getShape(hidden);
+     const variant: usize = if (residual == null) 0 else 1;
+     if (kernels[variant] == null) {
+         const ins = if (residual == null) mlx.mlx_vector_string_new_data(&.{ "hidden", "dynamic", "base" }, 3) else mlx.mlx_vector_string_new_data(&.{ "hidden", "dynamic", "base", "residual" }, 4);
+diff --git a/src/dsv41/dsv41_drafter.zig b/src/dsv41/dsv41_drafter.zig
+index 8688157..257a156 100644
+--- a/src/dsv41/dsv41_drafter.zig
++++ b/src/dsv41/dsv41_drafter.zig
+@@ -42,7 +42,23 @@ pub fn stageBlock(xfm: *const Trunk) u32 {
+ /// Resident DeepSeek-V4.1 STQ marginal verify cost scales down with TP world size on M5 Ultra
+ /// (TP1: ~2.5 ms/row; TP2: ~1.2 ms/row; TP4: ~0.65 ms/row vs 9 ms streamed prior);
+ /// keep `drafter_rows.Cost`'s default priors when experts stream from SSD.
++fn parseSoloPriorsEnv() ?drafter_rows.CostPriors {
++    const raw_ptr = std.c.getenv("SUSHI_DSV41_SOLO_PRIORS") orelse return null;
++    const raw = std.mem.trim(u8, std.mem.span(raw_ptr), " \t\r\n");
++    if (raw.len == 0 or std.mem.eql(u8, raw, "0") or std.ascii.eqlIgnoreCase(raw, "off")) return null;
++    var it = std.mem.splitScalar(u8, raw, ',');
++    const s0 = it.next() orelse return null;
++    const s1 = it.next() orelse return null;
++    const s2 = it.next() orelse return null;
++    const plain_ms = std.fmt.parseFloat(f32, std.mem.trim(u8, s0, " ")) catch return null;
++    const step_ms = std.fmt.parseFloat(f32, std.mem.trim(u8, s1, " ")) catch return null;
++    const draft_ms = std.fmt.parseFloat(f32, std.mem.trim(u8, s2, " ")) catch return null;
++    if (!(plain_ms > 0 and step_ms > 0 and draft_ms > 0)) return null;
++    return .{ .plain_ms = plain_ms, .step_ms = step_ms, .draft_ms = draft_ms };
++}
++
+ pub fn soloCostPriors(xfm: *const Trunk) ?drafter_rows.CostPriors {
++    if (parseSoloPriorsEnv()) |pr| return pr;
+     if (!xfm.config.expert_resident) return null;
+     const model = dsv41_state.modelOf(xfm);
+     const world: u32 = if (model) |m| (if (m.head_plan) |pl| pl.size else 1) else 1;
+diff --git a/src/dsv41/dsv41_forward.zig b/src/dsv41/dsv41_forward.zig
+index b3595c3..c2fab4c 100644
+--- a/src/dsv41/dsv41_forward.zig
++++ b/src/dsv41/dsv41_forward.zig
+@@ -300,6 +300,7 @@ pub const JoinedRows = struct {
+ fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_rows: usize) void {
+     if (rows.engram_pf != null) return; // `prefetchJoinedEngramEarly` already started it.
+     if (plan_api.session.mode == .dry) return;
++    if (tp.on() and tp.engramOwnerRank() != null) return;
+     const hs = &(m.hash orelse return);
+     if (m.engrams.len == 0 or !m.decode_engram_ahead or ps.len <= 1 or split_every_layer or
+         m.tap != null or m.profile != null or total_rows == 0 or total_rows > JOINED_NARROW_ROWS) return;
+@@ -336,6 +337,7 @@ fn prefetchJoinedEngram(m: *Model, ps: []const Pass, rows: *JoinedRows, total_ro
+ /// `prefetchJoinedEngram`; `expect_rows` must match what `beginPassWith` will store.
+ fn prefetchJoinedEngramEarly(m: *Model, segs: []const Seg, rows: *JoinedRows, total_rows: usize) void {
+     if (plan_api.session.mode == .dry) return;
++    if (tp.on() and tp.engramOwnerRank() != null) return;
+     const hs = &(m.hash orelse return);
+     if (m.engrams.len == 0 or !m.decode_engram_ahead or segs.len <= 1 or split_every_layer or
+         m.tap != null or m.profile != null or total_rows == 0 or total_rows > JOINED_NARROW_ROWS) return;
+@@ -391,6 +393,25 @@ fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li:
+         defer w_mod.readDone(.engram, rt);
+         const raw_eng = if (plan_api.session.mode == .dry)
+             try e.table.dequantDryAs(sc.a, total_tokens * cols, m.act, m.s)
++        else if (tp.on() and tp.engramOwnerRank() != null) blk_bcast: {
++            const owner = tp.engramOwnerRank().?;
++            const n_rows = total_tokens * cols;
++            if (tp.rank == owner) {
++                const ids = try sc.a.alloc(u32, n_rows);
++                defer sc.a.free(ids);
++                const n_layers = m.hash.?.n_layers;
++                var dst: usize = 0;
++                for (ps) |p| {
++                    for (0..p.ids.len) |t| {
++                        @memcpy(ids[dst * cols ..][0..cols], p.rows[(t * n_layers + ei) * cols ..][0..cols]);
++                        dst += 1;
++                    }
++                }
++                break :blk_bcast try dsv41_model.loadOwnerEngramBroadcast(sc.a, &e.table, ids, n_rows, m.act, m.s);
++            }
++            break :blk_bcast try dsv41_model.loadOwnerEngramBroadcast(sc.a, &e.table, null, n_rows, m.act, m.s);
++        } else if (e.table.fd < 0)
++            try e.table.dequantDryAs(sc.a, total_tokens * cols, m.act, m.s)
+         else if (rows.engram_pf) |pf| blk: {
+             // Hand off the open GPU pass only when `pf.take` would actually block on Engram SSD reads, so already-ready
+             // prefetches (including full-resident models with warm/finished Engram prefetches) never split a GPU CB.
+diff --git a/src/dsv41/dsv41_model.zig b/src/dsv41/dsv41_model.zig
+index 8e612d5..30efc60 100644
+--- a/src/dsv41/dsv41_model.zig
++++ b/src/dsv41/dsv41_model.zig
+@@ -1135,7 +1135,7 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
+     // Overlap Engram RAM-resident e8m0 scale `pread`s on a background thread while the main thread
+     // builds all layers, expert banks, and DSpark; joined cleanly in `initEngramWithPreload` or
+     // cancelled/cleaned up on any error teardown.
+-    const engram_preload: ?*w_mod.EngramPreload = if (c.engram.n > 0)
++    const engram_preload: ?*w_mod.EngramPreload = if (c.engram.n > 0 and !tp.skipLocalEngramFiles())
+         try w_mod.EngramPreload.start(gpa, c.engram, dir_path, lc.engramPolicy())
+     else
+         null;
+@@ -1334,7 +1334,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
+             try mla.attentionRows(&asc, actx, li, h, segs, ride)
+         else
+             try mla.attention(&asc, actx, st, li, h, p0, sh, span, ride);
+-        const o_sum = try tp.sum(&asc, o);
++        const o_sum = if (tp.replicateAttn()) o else try tp.sum(&asc, o);
+         if (rode) |r| pa.mix.sp = .{ .pre = try sc.keep(asc.out(r.pre)), .post = try sc.keep(asc.out(r.post)), .comb = try sc.keep(asc.out(r.comb)) };
+         break :blk try sc.keep(asc.out(if (project) try projection.write(&asc, o_sum, active) else o_sum));
+     };
+@@ -3616,6 +3616,49 @@ pub fn takeEngram(m: *Model, p: *Pass, pf: *engram.Prefetch, ei: usize, n: usize
+     return m.engrams[ei].table.dequantAs(raw, n, m.act, m.s);
+ }
+ 
++/// Reads Engram rows on the designated owner rank (`SUSHI_TP_ENGRAM_OWNER`) and broadcasts
++/// exact raw weights + scales over RDMA to all ranks so non-owner ranks need zero local Engram files
++/// while keeping 100% bit-exact Engram activations on every prefill, decode, verify, and joined step.
++pub fn loadOwnerEngramBroadcast(
++    gpa: std.mem.Allocator,
++    table: *const engram.Table,
++    mine_opt: ?[]const u32,
++    n_rows: usize,
++    act: mlx.mlx_dtype,
++    s: mlx.mlx_stream,
++) !A {
++    if (mlx.engine.isStream(s)) try mlx.engine.submit();
++    const owner = tp.engramOwnerRank().?;
++    const w_bytes = n_rows * @as(usize, table.w_row);
++    const s_bytes = n_rows * @as(usize, table.sdim);
++    const w_pad = (w_bytes + 3) & ~@as(usize, 3);
++    const total_bytes = w_pad + s_bytes;
++    var stack_pkt: [131072]u8 align(4) = undefined;
++    var heap_u32: ?[]u32 = null;
++    defer if (heap_u32) |h| gpa.free(h);
++    const pkt: []align(4) u8 = if (total_bytes <= stack_pkt.len)
++        stack_pkt[0..total_bytes]
++    else blk_alloc: {
++        const h = try gpa.alloc(u32, (total_bytes + 3) / 4);
++        heap_u32 = h;
++        break :blk_alloc std.mem.sliceAsBytes(h)[0..total_bytes];
++    };
++    const w_al: []align(4) u8 = pkt[0..w_bytes];
++    const s_al: []align(4) u8 = @alignCast(pkt[w_pad..][0..s_bytes]);
++    if (tp.rank == owner) {
++        const mine = mine_opt.?;
++        const raw = (try table.tryReadCached(gpa, mine)) orelse try table.read(gpa, mine);
++        defer raw.deinit(gpa);
++        @memcpy(w_al, raw.w);
++        @memcpy(s_al, raw.s);
++        try tp.broadcastBytes(pkt, owner);
++        return try table.dequantAs(raw, n_rows, act, s);
++    } else {
++        try tp.broadcastBytes(pkt, owner);
++        return try table.dequantAs(.{ .w = w_al, .s = s_al }, n_rows, act, s);
++    }
++}
++
+ fn loadMicrobatchEngram(m: *Model, p: *Pass, ei: usize) !A {
+     const gpa = m.gpa;
+     const L = p.ids.len;
+@@ -3634,7 +3677,17 @@ fn loadMicrobatchEngram(m: *Model, p: *Pass, ei: usize) !A {
+         defer w_mod.readDone(.engram, rt);
+         const raw_eng = if (plan_api.session.mode == .dry)
+             try e.table.dequantDryAs(gpa, engramRows(p, L, nc), m.act, m.s)
+-        else if (p.engram_pf) |pf|
++        else if (tp.on() and tp.engramOwnerRank() != null) blk_bcast: {
++            const owner = tp.engramOwnerRank().?;
++            const n_rows = L * nc;
++            if (tp.rank == owner) {
++                const mine = try gpa.alloc(u32, n_rows);
++                defer gpa.free(mine);
++                for (0..L) |t| @memcpy(mine[t * nc ..][0..nc], p.rows[(t * hs.n_layers + ei) * nc ..][0..nc]);
++                break :blk_bcast try loadOwnerEngramBroadcast(gpa, &e.table, mine, n_rows, m.act, m.s);
++            }
++            break :blk_bcast try loadOwnerEngramBroadcast(gpa, &e.table, null, n_rows, m.act, m.s);
++        } else if (p.engram_pf) |pf|
+             try takeEngram(m, p, pf, ei, engramRows(p, L, nc))
+         else blk: {
+             const mine = try gpa.alloc(u32, L * nc);
+@@ -3661,6 +3714,7 @@ fn spIndexRows() ?mla.SpRows {
+ }
+ 
+ fn engramShard() ?moe_mod.EngramShard {
++    if (tp.engramOwnerRank() != null) return null;
+     if (comptime builtin.is_test) if (tp_sp_sim_for_test) |n| return .{ .rank = 0, .size = n, .sim = true };
+     if (!tp.on()) return null;
+     const size = tp.effSize();
+@@ -3709,6 +3763,7 @@ fn replaceHandle(dst: *A, v: A) void {
+ const Flight = struct {
+     sc: Scope,
+     h: tp.AsyncSum = .{},
++    local_x: A = none,
+     live: bool = false,
+     open: bool = true,
+ 
+@@ -3722,9 +3777,17 @@ const Flight = struct {
+         return f;
+     }
+ 
++    /// Holds an already-replicated local tensor `x` without issuing a TP collective.
++    fn startLocal(m: *const Model, x: A) !Flight {
++        var f: Flight = .{ .sc = m.scope() };
++        errdefer f.sc.deinit();
++        f.local_x = try f.sc.keep(x);
++        return f;
++    }
++
+     /// The landed rows, moved into `dst`; the input's scope closes.
+     fn land(self: *Flight, dst: *Scope) !A {
+-        const raw = try tp.sumAwait(&self.sc, &self.h);
++        const raw = if (self.live) try tp.sumAwait(&self.sc, &self.h) else self.local_x;
+         self.live = false;
+         const kept = try dst.keep(self.sc.out(raw));
+         self.sc.deinit();
+@@ -3804,7 +3867,7 @@ fn microAttn(m: *Model, p: *Pass, mb: *Micro, li: usize, eng: ?MicroEngram, tgt:
+     replaceHandle(&mb.post, asc.out(sa.post));
+     replaceHandle(&mb.comb, asc.out(sa.comb));
+     const o = try mla.attention(&asc, actx, p.st, li, pa.h, p.p0 + mb.off, &mb.sh, p.span, null);
+-    return Flight.start(m, asc.out(o));
++    return if (tp.replicateAttn()) Flight.startLocal(m, asc.out(o)) else Flight.start(m, asc.out(o));
+ }
+ 
+ /// Lands the previous layer's deferred MoE collective `pend`, fuses `hcExpand + hcPre` for layer `li`'s attention
+@@ -3830,7 +3893,7 @@ fn microAttnWithPend(m: *Model, p: *Pass, mb: *Micro, li: usize, pend: *?Flight,
+     w_mod.freeHandle(&mb.x);
+     w_mod.freeHandle(&mb.cpre);
+     const o = try mla.attention(&asc, actx, p.st, li, pa.h, p.p0 + mb.off, &mb.sh, p.span, null);
+-    return Flight.start(m, asc.out(o));
++    return if (tp.replicateAttn()) Flight.startLocal(m, asc.out(o)) else Flight.start(m, asc.out(o));
+ }
+ 
+ /// Lands `mb`'s attention collective, runs the FFN stage's hcPre, router, and routed experts, and starts the MoE collective.
+@@ -4422,6 +4485,18 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
+             defer w_mod.readDone(.engram, rt);
+             const raw_eng = if (plan_api.session.mode == .dry)
+                 try e.table.dequantDryAs(gpa, engramRows(p, L, nc), m.act, m.s)
++            else if (tp.on() and tp.engramOwnerRank() != null) blk_bcast: {
++                const owner = tp.engramOwnerRank().?;
++                const n_rows = L * nc;
++                if (tp.rank == owner) {
++                    const mine = try gpa.alloc(u32, n_rows);
++                    defer gpa.free(mine);
++                    for (0..L) |t| @memcpy(mine[t * nc ..][0..nc], p.rows[(t * hs.n_layers + ei) * nc ..][0..nc]);
++                    break :blk_bcast try loadOwnerEngramBroadcast(gpa, &e.table, mine, n_rows, m.act, m.s);
++                }
++                break :blk_bcast try loadOwnerEngramBroadcast(gpa, &e.table, null, n_rows, m.act, m.s);
++            } else if (e.table.fd < 0)
++                try e.table.dequantDryAs(gpa, engramRows(p, L, nc), m.act, m.s)
+             else if (p.engram_pf) |pf|
+                 try takeEngram(m, p, pf, ei, engramRows(p, L, nc))
+             else blk: {
+@@ -4856,6 +4931,7 @@ pub fn prefetchEngram(m: *Model, p: *Pass) !void {
+     var adopted = false;
+     defer if (carried) |pf| if (!adopted) pf.finish();
+     const hs = &(m.hash orelse return);
++    if (tp.on() and tp.engramOwnerRank() != null) return;
+     if (m.engrams.len == 0 or (!m.decode_engram_ahead and p.ids.len <= NARROW_ROWS)) return;
+     const sharded_ex = if (slices != null) null else engram.tpShardExchange(p.ids.len);
+     const want_rows = if (slices) |sl| try engram.Prefetch.sliceIds(m.gpa, p.rows, hs.n_layers * hs.cols(), sl) else p.rows;
+@@ -4913,6 +4989,7 @@ pub fn prefetchEngram(m: *Model, p: *Pass) !void {
+ pub fn warmDraftEngram(m: *Model, st: *const State, t1: u32) void {
+     m.dropDraftEngramWarm();
+     if (plan_api.session.mode == .dry) return;
++    if (tp.on() and tp.skipLocalEngramFiles()) return;
+     const pool = m.engram_pool orelse return;
+     if (m.engrams.len == 0 or !m.decode_engram_ahead or m.tap != null or m.profile != null) return;
+     const hs = &(m.hash orelse return);
+@@ -4938,6 +5015,7 @@ pub fn warmDraftEngram(m: *Model, st: *const State, t1: u32) void {
+ /// 24 row ids of 2 tables a token. A failure leaves the next pass to read its own.
+ fn aheadEngram(m: *Model, p: *Pass) !void {
+     if (plan_api.session.mode == .dry) return;
++    if (tp.on() and tp.engramOwnerRank() != null) return;
+     if (p.ahead_started or p.ahead.len == 0) return;
+     p.ahead_started = true;
+     const hs = &(m.hash orelse return);
+diff --git a/src/dsv41/dsv41_moe.zig b/src/dsv41/dsv41_moe.zig
+index bb35107..04dd571 100644
+--- a/src/dsv41/dsv41_moe.zig
++++ b/src/dsv41/dsv41_moe.zig
+@@ -961,7 +961,18 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
+         const early = !ctx.sync_layers and rows <= exl3.kernels.DECODE_ROWS_MAX;
+         const resident = residentLayer(ctx, li);
+         const resident_engine = mlx.engine.isStream(ctx.s) and resident;
+-        if (early and !resident_engine) try w_mod.submitWith(r.idx, ride);
++        const tp_pf_target: ?usize = if (early and !resident_engine and tpPrefetchOn()) prefetchTarget(ctx, sh, li, rows) else null;
++        const tp_pf_pred: A = if (tp_pf_target) |j| try predictLogits(sc, ctx, h, j) else none;
++        if (early and !resident_engine) {
++            if (tp_pf_pred.ctx != null) {
++                var rode_tp: [w_mod.max_ride]A = undefined;
++                @memcpy(rode_tp[0..ride.len], ride);
++                rode_tp[ride.len] = tp_pf_pred;
++                try w_mod.submitWith(r.idx, rode_tp[0 .. ride.len + 1]);
++            } else {
++                try w_mod.submitWith(r.idx, ride);
++            }
++        }
+         // A wide chunk's shared expert rides the routed launches when the trellis chain takes it there, and so does a
+         // resident layer's at decode widths: no host read of its picks waits for a chain of its own to hide behind.
+         // Joined 17..64-row resident passes keep the `moeDecodeClampedWith` entry (sorted INT8/BF16 NAX MoE on
+@@ -985,6 +996,11 @@ pub fn moe(sc: *Scope, ctx: MoeCtx, li: usize, h: A, sh: *Shared, r: kernels.Rou
+         }
+         const host0 = if (pf != null and hk.host_ns != null) hk.host_ns.?(hk.ctx) else 0;
+         const out = try sc.astype(try hk.apply(hk.ctx, sc, li, h, r.idx, r.wts, r.logits, r.local, sy), ctx.act);
++        if (tp_pf_pred.ctx != null) {
++            const tight = if (hk.tight_residency) |tr| tr(hk.ctx) else false;
++            const pred_visit = sh.visit + (prefetchLeadOverrideFor(rows, true, tight) orelse ctx.prefetch_lead_rows);
++            issuePrefetchDirect(ctx, tp_pf_pred, tp_pf_target.?, pred_visit, sh.bos.kind) catch {};
++        }
+         if (pf) |p| {
+             try p.mark(.routed, &.{out});
+             if (hk.host_ns) |f| p.hostShare(f(hk.ctx) - host0);
+@@ -1440,28 +1456,37 @@ fn rankPicks(logits: []const f32, bias: []const f32, penalty: ?[]const f32, out:
+     prefetch_mod.rankPicks(.sqrt_softplus, logits, bias, penalty, out, best);
+ }
+ 
+-/// Hands the stream the experts the prefetch layer's router is expected to pick, ranked from `u.pred`.
+-fn issuePrefetch(ctx: MoeCtx, u: *const Unresolved) !void {
++pub fn tpPrefetchOn() bool {
++    return envBoolDefault("SUSHI_DSV41_TP_PREFETCH", false);
++}
++
++/// Hands the stream the experts the prefetch layer's router is expected to pick, ranked from `pred`.
++fn issuePrefetchDirect(ctx: MoeCtx, pred: A, pred_layer: usize, pred_visit: usize, pred_bos: BosKind) !void {
+     if (plan_api.session.mode == .dry) return;
+     const hk = ctx.experts.hook;
+     const prefetch = hk.prefetch orelse return;
+-    const logits = try sc_mod.hostResultF32Async(u.pred);
+-    const bias = try sc_mod.hostResultF32Async(pickBias(&ctx.layers[u.pred_layer], u.pred_bos, false));
+-    const rows = dim(u.pred, 0);
++    const logits = try sc_mod.hostResultF32Async(pred);
++    const bias = try sc_mod.hostResultF32Async(pickBias(&ctx.layers[pred_layer], pred_bos, false));
++    const rows = dim(pred, 0);
+     const E = bias.len;
+     var pen_stack: [512]f32 = undefined;
+     const pen_buf = if (E <= pen_stack.len) pen_stack[0..E] else try ctx.gpa.alloc(f32, E);
+     defer if (E > pen_stack.len) ctx.gpa.free(pen_buf);
+-    const pen: ?[]const f32 = if (hk.prefetch_penalty) |pf_pen| (if (pf_pen(hk.ctx, u.pred_layer, pen_buf)) pen_buf else null) else null;
++    const pen: ?[]const f32 = if (hk.prefetch_penalty) |pf_pen| (if (pf_pen(hk.ctx, pred_layer, pen_buf)) pen_buf else null) else null;
+     const n: usize = @min(if (pen != null) @min(ctx.prefetch_n, ctx.cfg.top_k) else ctx.prefetch_n, prefetch_cand_max, E);
+     var cand: [16 * prefetch_cand_max]u16 = undefined;
+     var score: [16 * prefetch_cand_max]f32 = undefined;
+     for (0..rows) |r| rankPicks(logits[r * E ..][0..E], bias, pen, cand[r * n ..][0..n], score[r * n ..][0..n]);
+     if (ctx.loop_depth > 1) if (hk.prefetch_visit) |pf_visit| {
+-        pf_visit(hk.ctx, u.pred_visit, cand[0 .. rows * n], score[0 .. rows * n], rows, n, ctx.prefetch_m);
++        pf_visit(hk.ctx, pred_visit, cand[0 .. rows * n], score[0 .. rows * n], rows, n, ctx.prefetch_m);
+         return;
+     };
+-    prefetch(hk.ctx, u.pred_layer, cand[0 .. rows * n], score[0 .. rows * n], rows, n, ctx.prefetch_m);
++    prefetch(hk.ctx, pred_layer, cand[0 .. rows * n], score[0 .. rows * n], rows, n, ctx.prefetch_m);
++}
++
++/// Hands the stream the experts the prefetch layer's router is expected to pick, ranked from `u.pred`.
++fn issuePrefetch(ctx: MoeCtx, u: *const Unresolved) !void {
++    return issuePrefetchDirect(ctx, u.pred, u.pred_layer, u.pred_visit, u.pred_bos);
+ }
+ 
+ /// The host's check of an unresolved layer: null when its queued chain stands, else the layer's exact output stream.
+diff --git a/src/dsv41/dsv41_packed_prefill.zig b/src/dsv41/dsv41_packed_prefill.zig
+index 8471c54..8947671 100644
+--- a/src/dsv41/dsv41_packed_prefill.zig
++++ b/src/dsv41/dsv41_packed_prefill.zig
+@@ -195,6 +195,7 @@ fn begin(m: *model.Model, sg: forward.Seg, i: usize) !model.Pass {
+ }
+ 
+ fn prefetch(m: *model.Model, ps: []const model.Pass, total: usize) !?*engram.Prefetch {
++    if (@import("../tp.zig").on() and @import("../tp.zig").engramOwnerRank() != null) return null;
+     const hs = &(m.hash orelse return null);
+     if (m.engrams.len == 0) return null;
+     var tables: [@import("dsv41_config.zig").max_engram]*const engram.Table = undefined;
+diff --git a/src/dsv41/dsv41_serving.zig b/src/dsv41/dsv41_serving.zig
+index cdc7601..092a4e9 100644
+--- a/src/dsv41/dsv41_serving.zig
++++ b/src/dsv41/dsv41_serving.zig
+@@ -535,8 +535,9 @@ pub fn warmWide(self: *Trunk, m: *dsv41_model.Model, stq: ?*dsv41_stream.StqStre
+     try plan_list.appendSlice(m.gpa, base_plans);
+     const moe_cut = sushi_exl3.policy.moeI8CutoverWarmRowsFor(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), sushi_exl3.device.current().class);
+     for (moe_cut) |cw| if (cw > 0) try plan_list.append(m.gpa, .{ cw, 0 });
+-    if (expert_exl3_kernels.gemmNaxOn()) {
+-        const moe_bm32 = dsv41_plan.moeI8Bm32WarmEdges(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), sushi_exl3.device.current().class);
++    const any_gemm_nax_wide = if (tp.on()) (try tp.minUsize(@intFromBool(!expert_exl3_kernels.gemmNaxOn()))) == 0 else expert_exl3_kernels.gemmNaxOn();
++    if (any_gemm_nax_wide) {
++        const moe_bm32 = dsv41_plan.moeI8Bm32WarmEdges(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), if (tp.on()) .c else sushi_exl3.device.current().class);
+         for (moe_bm32) |bw| {
+             if (bw == 0) continue;
+             var dup = false;
+@@ -1353,6 +1354,7 @@ pub fn warmJoinedEngramEarly(
+     const pool = m.engram_pool orelse return null;
+     if (m.engrams.len == 0 or !m.decode_engram_ahead or m.tap != null or m.profile != null) return null;
+     if (reqs.len == 0 or reqs.len != token_slices.len) return null;
++    if (tp.on() and tp.engramOwnerRank() != null) return null;
+     const hs = &(m.hash orelse return null);
+     const e0 = &m.engrams[0];
+     const cache = e0.table.cache orelse return null;
+diff --git a/src/dsv41/dsv41_warm.zig b/src/dsv41/dsv41_warm.zig
+index e5afd32..8fb9a7c 100644
+--- a/src/dsv41/dsv41_warm.zig
++++ b/src/dsv41/dsv41_warm.zig
+@@ -475,12 +475,13 @@ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
+     if (most > req_cap and v_max >= 2) {
+         var v_ids_full: [cfg_mod.ring_slack]u32 = @splat(t1);
+         var accepteds: [store_mod.max_joined_slots]usize = @splat(0);
++        const any_gemm_nax_r2 = if (tp.on()) (try tp.minUsize(@intFromBool(!exl3.kernels.gemmNaxOn()))) == 0 else exl3.kernels.gemmNaxOn();
+         var total_rows: usize = req_cap + 1;
+         while (total_rows <= most) : (total_rows = dsv41_plan.GroupTicks.nextCoveringTotal(total_rows, most)) {
+             const k: usize = @max(2, (total_rows + v_max - 1) / v_max);
+             if (k > req_cap) continue;
+             for ([_]bool{ false, true }) |nax| {
+-                if (nax and (!m.dspark_exact or !exl3.kernels.gemmNaxOn())) continue;
++                if (nax and (!m.dspark_exact or !any_gemm_nax_r2)) continue;
+                 var rem = total_rows;
+                 var opened: usize = 0;
+                 errdefer for (0..opened) |oi| dsv41_forward.dropVerifyReq(&reqs[oi]);
+@@ -580,7 +581,9 @@ fn warmOwnFills(m: *Model, t1: u32) !void {
+     if (limit <= 1) return;
+     const was = dsv41_model.ownBegin(m);
+     defer dsv41_model.ownEnd(m, was);
+-    if (mla.dsparkNaxFits(&m.cfg, m.act, m.attn_nax, m.fused)) {
++    const nax_local: usize = @intFromBool(mla.dsparkNaxFits(&m.cfg, m.act, m.attn_nax, m.fused));
++    const all_nax = if (tp.on()) (try tp.minUsize(nax_local)) != 0 else nax_local != 0;
++    if (all_nax) {
+         const fills = [_]usize{ 1, @min(@as(usize, 8), limit - 1) };
+         for (fills, 0..) |fill, fi| {
+             if (fi > 0 and fill == fills[0]) continue;
+diff --git a/src/dsv41/dsv41_weights.zig b/src/dsv41/dsv41_weights.zig
+index 6b6fbe8..2cba9e9 100644
+--- a/src/dsv41/dsv41_weights.zig
++++ b/src/dsv41/dsv41_weights.zig
+@@ -2699,7 +2699,16 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path:
+         var made = mlx.mlx_array_new();
+         const prod = try lc.res(mlx.mlx_multiply(&made, qw, kw, lc.s), &made);
+         try lc.stageEval(prod);
+-        var table: engram.Table = if (preload_opt) |ep| blk: {
++        const skip_engram_disk = @import("../tp.zig").skipLocalEngramFiles();
++        var table: engram.Table = if (skip_engram_disk) .{
++            .fd = -1,
++            .rows = e.rows[i],
++            .head_dim = e.head_dim,
++            .w_off = 0,
++            .s_off = 0,
++            .sdim = e.head_dim / 32,
++            .w_row = e.head_dim,
++        } else if (preload_opt) |ep| blk: {
+             const t = ep.tables[i].?;
+             ep.tables[i] = null;
+             break :blk t;
+@@ -2712,7 +2721,7 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path:
+             table.close();
+         }
+         const fallback = if (preload_opt) |ep| ep.fallback[i] else false;
+-        if (!fallback and plan.resident_scales and !table.hasResidentScales()) {
++        if (!skip_engram_disk and !fallback and plan.resident_scales and !table.hasResidentScales()) {
+             table.loadResidentScales(lc.gpa) catch |err| switch (err) {
+                 error.OutOfMemory => if (policy.options.pins.resident_scales == true) return err,
+                 else => return err,
+@@ -2724,8 +2733,8 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path:
+         }
+         // Omit RowCache.s allocation when e8m0 scales are RAM-resident to avoid duplicating scales.
+         const cache_sdim: u32 = if (table.hasResidentScales()) 0 else e.head_dim / 32;
+-        var rows = @min(plan.cache_rows_per_table, e.rows[i]);
+-        if (plan.resident_scales and !table.hasResidentScales()) {
++        var rows: u64 = if (skip_engram_disk) 0 else @min(plan.cache_rows_per_table, e.rows[i]);
++        if (!skip_engram_disk and plan.resident_scales and !table.hasResidentScales()) {
+             log.warn("[engram] layer {d}: resident scale budget unavailable, keeping disk-backed scales\n", .{l});
+             // Inline scales on a small table can cost more than the entire released sidecar.
+             const budget = engram.RowCache.bytesFor(rows, e.head_dim, 0) +| engram_store.ScaleBuf.maxBilledBytes(e.rows[i], cache_sdim);
+diff --git a/src/expert_store.zig b/src/expert_store.zig
+index 62ac5e1..293cfcf 100644
+--- a/src/expert_store.zig
++++ b/src/expert_store.zig
+@@ -1850,7 +1850,8 @@ fn populateExl3GroupedLayer(
+         var lo_off: u64 = 0;
+         var out_per_expert: u64 = full_per_expert;
+         var strided: ?pack.Strided = null;
+-        if (geometry.tp_moe_slice) |sl| {
++        const presliced_tp = if (std.c.getenv("SUSHI_TP_PRESLICED_EXPERTS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
++        if (if (presliced_tp) null else geometry.tp_moe_slice) |sl| {
+             const slice_ax: ?usize = switch (name.part) {
+                 0 => if (name.projection == 2) (if (name.pair_major) @as(usize, 2) else @as(usize, 1)) else (if (name.pair_major) @as(usize, 1) else @as(usize, 2)),
+                 1 => if (name.projection == 2) @as(usize, 1) else null,
+@@ -1888,7 +1889,8 @@ fn populateExl3GroupedLayer(
+     try plan.finish(geometry.experts, 1, false, geometry.experts);
+     // A pair-major pack starts every trellis on a page of its shard, so its pools start on pages and a fill can skip the bounce.
+     // On-the-fly TP slicing offsets into an unsplit shard, so skip page-aligned bounce bypass.
+-    const on_pages = store.tile_order == .pair_major and geometry.tp_moe_slice == null;
++    const presliced_tp_pages = if (std.c.getenv("SUSHI_TP_PRESLICED_EXPERTS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
++    const on_pages = store.tile_order == .pair_major and (geometry.tp_moe_slice == null or presliced_tp_pages);
+     const layer_spans = store.spans[@as(usize, layer) * geometry.experts * component_count ..][0 .. @as(usize, geometry.experts) * component_count];
+     const cut = try pack.groupedLayerSpans(
+         &plan,
+diff --git a/src/mistral5/arch.zig b/src/mistral5/arch.zig
+index 25da96f..b59e707 100644
+--- a/src/mistral5/arch.zig
++++ b/src/mistral5/arch.zig
+@@ -397,6 +397,9 @@ pub const runtime_traits = traits.make(traits.RuntimeTraits, .{
+     .owns_module_decode_state = ownsModuleDecodeState,
+     .load_weights = load.weights,
+     .load_resident_bytes = load.residentLoadBytes,
++    .load_drafter_chosen = load.drafterChosen,
++    .load_dflash = load.loadDflash,
++    .load_bind_dflash = load.bindDflash,
+     .reconfig_seats = reconfigSeats,
+     .apply_cache_bias = applyCacheBias,
+ });
+diff --git a/src/mistral5/mistral5_dflash.zig b/src/mistral5/mistral5_dflash.zig
+new file mode 100644
+index 0000000..bfee235
+--- /dev/null
++++ b/src/mistral5/mistral5_dflash.zig
+@@ -0,0 +1,439 @@
++//! Mistral 5 DFlash2 block-diffusion drafter + E.T. Jaynes Bayesian speculative controller.
++//! Merges Sushi v1.11.1 Cooler execution, TensorFold's 5L DFlash2 (DynConv + CandidateSelector + NoPE),
++//! and Jaynes Ch. 2 & Ch. 6 forgetting Beta-Binomial adaptive depth k* with zero-loss target verification.
++const std = @import("std");
++const api = @import("../tensor/api.zig");
++const mlx = @import("../mlx.zig");
++const log = @import("../log.zig");
++const dflash_mod = @import("../dflash.zig");
++const sampler = @import("../sampler.zig");
++const spec = @import("../spec_commit.zig");
++const fwd = @import("mistral5_forward.zig");
++const mtp = @import("mistral5_mtp.zig");
++const model_mod = @import("mistral5_model.zig");
++
++const Arr = api.Arr;
++const Model = model_mod.Model;
++const Request = model_mod.Request;
++
++pub const max_taps: usize = 8;
++
++/// E.T. Jaynes (Ch. 2 & Ch. 6) forgetting Beta-Binomial speculative depth controller.
++/// Tracks non-stationary token acceptance theta_hat = alpha / (alpha + beta), calibrates
++/// per-slot drafter probabilities p_cal_j = 0.85 * p_j + 0.15 * theta_hat, and selects
++/// k* = argmax_{k in 0..K} E[tokens(k)] / T_verify(k), triggering fast B=1 verify bypass when k* == 0.
++pub const BayesianSpecController = struct {
++    alpha: f32 = 2.8,
++    beta: f32 = 1.2,
++    gamma: f32 = 0.88,
++    plain_ms: f32 = 19.2,
++    draft_ms: f32 = 3.8,
++    step_ms: f32 = 3.0,
++    rounds: u64 = 0,
++    bypasses: u64 = 0,
++    total_drafted: u64 = 0,
++    total_accepted: u64 = 0,
++    last_k_star: usize = 0,
++
++    pub fn thetaHat(self: *const BayesianSpecController) f32 {
++        return self.alpha / (self.alpha + self.beta);
++    }
++
++    pub fn calibrate(self: *const BayesianSpecController, raw_p: f32) f32 {
++        const p = std.math.clamp(raw_p, 1e-4, 1.0 - 1e-4);
++        return std.math.clamp(0.85 * p + 0.15 * self.thetaHat(), 1e-4, 1.0 - 1e-4);
++    }
++
++    pub fn chooseK(self: *BayesianSpecController, raw_probs: []const f32) usize {
++        var best_k: usize = 0;
++        var best_rate: f32 = 1.0 / @max(self.plain_ms, 0.5);
++        var surv: f32 = 1.0;
++        var expected_tokens: f32 = 1.0;
++        for (raw_probs, 0..) |rp, i| {
++            surv *= self.calibrate(rp);
++            expected_tokens += surv;
++            const k = i + 1;
++            const t_k = self.draft_ms + self.plain_ms + @as(f32, @floatFromInt(k)) * self.step_ms;
++            const rate = expected_tokens / @max(t_k, 0.5);
++            if (rate > best_rate) {
++                best_rate = rate;
++                best_k = k;
++            }
++        }
++        if (best_k == 0) self.bypasses += 1;
++        self.last_k_star = best_k;
++        return best_k;
++    }
++
++    pub fn observe(self: *BayesianSpecController, drafted: usize, accepted: usize) void {
++        if (drafted == 0) return;
++        const acc_f: f32 = @floatFromInt(accepted);
++        // Chain-rule Bernoulli likelihood: `accepted` successes + 1 failure iff mismatch occurred.
++        const rej_f: f32 = if (accepted < drafted) 1.0 else 0.0;
++        self.alpha = @max(self.gamma * self.alpha + acc_f, 0.5);
++        self.beta = @max(self.gamma * self.beta + rej_f, 0.5);
++        self.rounds += 1;
++        self.total_drafted += drafted;
++        self.total_accepted += accepted;
++        if (statsEnvOn() and (self.rounds == 1 or self.rounds % 25 == 0)) {
++            const avg_acc = @as(f64, @floatFromInt(self.total_accepted)) / @as(f64, @floatFromInt(self.rounds));
++            log.info("[m5-dflash-jaynes] rounds={d} theta_hat={d:.3} last_k*={d} bypasses={d} avg_accept={d:.2} tok/rd (mean_commit={d:.2})\n", .{
++                self.rounds,
++                self.thetaHat(),
++                self.last_k_star,
++                self.bypasses,
++                avg_acc,
++                1.0 + avg_acc,
++            });
++        }
++    }
++};
++
++fn statsEnvOn() bool {
++    const v = std.c.getenv("SUSHI_M5_DFLASH_STATS") orelse return true;
++    return v[0] != 0 and v[0] != '0';
++}
++
++pub fn tapModeFromEnv() fwd.TapMode {
++    const raw = std.c.getenv("SUSHI_M5_DFLASH_TAP") orelse return .readout_norm;
++    const s = std.mem.span(raw);
++    if (std.mem.eql(u8, s, "readout_unnorm") or std.mem.eql(u8, s, "unnorm")) return .readout_unnorm;
++    if (std.mem.eql(u8, s, "next_attn") or std.mem.eql(u8, s, "next_attn_read")) return .next_attn_read;
++    if (std.mem.eql(u8, s, "stream0")) return .stream0;
++    return .readout_norm;
++}
++
++pub fn jaynesBypassEnabled() bool {
++    const raw = std.c.getenv("SUSHI_M5_DFLASH_JAYNES") orelse return true;
++    return raw[0] != 0 and raw[0] != '0';
++}
++
++/// Per-request DFlash2 state owned by `mistral5_model.Request`.
++pub const ReqState = struct {
++    ctx: ?dflash_mod.DflashCtx = null,
++    tap_out: [max_taps]Arr = @splat(api.none),
++    verify_taps: [max_taps]Arr = @splat(api.none),
++    tap_hook: fwd.DflashTap = .{ .ids = &.{}, .out = &.{} },
++    n_taps: usize = 0,
++    jaynes: BayesianSpecController = .{},
++    last_drafted: usize = 0,
++
++    pub fn isReady(self: *const ReqState, cache_pos: usize) bool {
++        if (self.ctx) |*c| {
++            return cache_pos > 0 and c.absLen() == cache_pos;
++        }
++        return false;
++    }
++
++    pub fn clearTapOut(self: *ReqState) void {
++        for (&self.tap_out) |*a| {
++            api.free(a.*);
++            a.* = api.none;
++        }
++    }
++
++    pub fn clearVerifyTaps(self: *ReqState) void {
++        for (&self.verify_taps) |*a| {
++            api.free(a.*);
++            a.* = api.none;
++        }
++    }
++
++    pub fn reset(self: *ReqState) void {
++        self.clearTapOut();
++        self.clearVerifyTaps();
++        if (self.ctx) |*c| {
++            c.deinit();
++            self.ctx = null;
++        }
++        self.n_taps = 0;
++        self.last_drafted = 0;
++        self.jaynes = .{};
++    }
++
++    pub fn deinit(self: *ReqState) void {
++        self.reset();
++    }
++};
++
++/// Attach the tap hook before `fwd.forward` whenever a DFlash2 model is active on `m`.
++pub fn prepareForward(m: *Model, r: *Request) void {
++    const df = m.dflash orelse {
++        r.dflash_tap = null;
++        return;
++    };
++    const n_taps = df.config.target_layer_ids.len;
++    if (n_taps == 0 or n_taps > max_taps) {
++        r.dflash_tap = null;
++        return;
++    }
++    r.dflash.clearTapOut();
++    r.dflash.n_taps = n_taps;
++    r.dflash.tap_hook = .{
++        .ids = df.config.target_layer_ids,
++        .out = r.dflash.tap_out[0..n_taps],
++        .mode = tapModeFromEnv(),
++    };
++    r.dflash_tap = &r.dflash.tap_hook;
++}
++
++/// Commit taps from a prefill/plain forward, or park them in `verify_taps` until `finishVerify`.
++/// `first_pos` is `r.cache.pos` BEFORE `r.cache.advance(n)`.
++pub fn afterForward(m: *Model, r: *Request, n: usize, first_pos: usize, is_verify: bool) !void {
++    r.dflash_tap = null;
++    const df = m.dflash orelse return;
++    const n_taps = r.dflash.n_taps;
++    if (n_taps == 0 or n_taps != df.config.target_layer_ids.len) return;
++    if (is_verify) {
++        r.dflash.clearVerifyTaps();
++        for (0..n_taps) |i| {
++            r.dflash.verify_taps[i] = r.dflash.tap_out[i];
++            r.dflash.tap_out[i] = api.none;
++        }
++        return;
++    }
++    defer r.dflash.clearTapOut();
++    try commitTaps(m, df, r, &r.dflash.tap_out, n_taps, n, first_pos);
++}
++
++/// Called from `finishRecorded` to commit ONLY the accepted prefix `[0 .. accepted + 1]`
++/// into the assistant's KV cache and update the Jaynes Beta-Binomial controller.
++pub fn finishVerify(m: *Model, r: *Request, accepted: usize, mark_pos: usize) !void {
++    const df = m.dflash orelse return;
++    const n_taps = df.config.target_layer_ids.len;
++    defer r.dflash.clearVerifyTaps();
++    if (r.dflash.verify_taps[0].ctx == null) return;
++    try commitTaps(m, df, r, &r.dflash.verify_taps, n_taps, accepted + 1, mark_pos);
++    r.dflash.jaynes.observe(r.dflash.last_drafted, accepted);
++    r.dflash.last_drafted = 0;
++}
++
++fn commitTaps(
++    m: *Model,
++    df: *const dflash_mod.DflashModel,
++    r: *Request,
++    taps: *[max_taps]Arr,
++    n_taps: usize,
++    n_rows: usize,
++    first_pos: usize,
++) !void {
++    if (n_rows == 0) return;
++    if (r.dflash.ctx) |*c| {
++        if (c.absLen() != first_pos) {
++            c.deinit();
++            r.dflash.ctx = null;
++        }
++    }
++    if (r.dflash.ctx == null) {
++        var c = try dflash_mod.DflashCtx.init(m.allocator, df, first_pos);
++        const init_bound = @min(r.limit, @max(n_rows + df.config.block_size + 512, 8192));
++        c.cache.bound(init_bound);
++        r.dflash.ctx = c;
++    }
++    const ctx = &r.dflash.ctx.?;
++    const need_rows = ctx.cache.step + n_rows + df.config.block_size + 64;
++    if (ctx.cache.end_tokens < need_rows) {
++        ctx.cache.bound(@min(r.limit, @max(need_rows * 2, need_rows + 2048)));
++    }
++    var captures: [max_taps]mlx.mlx_array = @splat(api.none);
++    defer for (captures[0..n_taps]) |c| api.free(c);
++    const dim_c: c_int = @intCast(m.config.dim);
++    const rows_c: c_int = @intCast(n_rows);
++    for (0..n_taps) |i| {
++        if (taps[i].ctx == null) return error.Mistral5MissingHistory;
++        const sl = try model_mod.rows(taps[i], 0, n_rows);
++        defer api.free(sl);
++        captures[i] = try api.reshape(sl, &.{ 1, rows_c, dim_c });
++    }
++    try dflash_mod.appendContext(df, &r.dflash.ctx.?, captures[0..n_taps], first_pos);
++    const eval_vec = mlx.mlx_vector_array_new();
++    defer _ = mlx.mlx_vector_array_free(eval_vec);
++    r.dflash.ctx.?.appendEvalArrays(eval_vec);
++    try mlx.check(mlx.mlx_eval(eval_vec));
++}
++
++fn probToLogit(p_in: f32) f32 {
++    const p = std.math.clamp(p_in, 1e-5, 1.0 - 1e-5);
++    return std.math.clamp(@log(p / (1.0 - p)), -12.0, 12.0);
++}
++
++pub fn draft(m: *Model, r: *Request, pending: u32, limit: usize) !mtp.Draft {
++    return draftImpl(m, r, pending, limit, null, 0, 0);
++}
++
++pub fn draftSampled(
++    m: *Model,
++    r: *Request,
++    pending: u32,
++    limit: usize,
++    sampling: sampler.SamplingParams,
++    round_root: u64,
++    draw_base: u64,
++) !mtp.Draft {
++    if (!spec.stochasticSpecEligible(sampling)) return draft(m, r, pending, limit);
++    return draftImpl(m, r, pending, limit, sampling, round_root, draw_base);
++}
++
++fn draftImpl(
++    m: *Model,
++    r: *Request,
++    pending: u32,
++    limit: usize,
++    sampling_opt: ?sampler.SamplingParams,
++    round_root: u64,
++    draw_base: u64,
++) !mtp.Draft {
++    const df = m.dflash orelse return error.Mistral5MissingHistory;
++    const ctx = if (r.dflash.ctx) |*c| c else return error.Mistral5MissingHistory;
++    if (ctx.absLen() != r.cache.pos) return error.Mistral5CachePositionMismatch;
++
++    const bs: usize = df.config.block_size;
++    if (bs < 2 or bs > 32) return error.InvalidDflashBlockSize;
++    const need_rows = ctx.cache.step + bs + 16;
++    if (ctx.cache.end_tokens < need_rows) {
++        ctx.cache.bound(@min(r.limit, need_rows + 2048));
++    }
++    const want_drafts: usize = @max(@as(usize, 1), @min(limit, @min(mtp.depth, bs - 1)));
++    const want_rows: u32 = @intCast(1 + want_drafts);
++    const dim_c: c_int = @intCast(m.config.dim);
++    const vocab: usize = m.config.vocab_size;
++
++    // 1. Build full-width noise block [anchor, mask × (block_size - 1)] matching DFlash2 training geometry.
++    var noise_ids: [32]u32 = undefined;
++    noise_ids[0] = pending;
++    for (1..bs) |i| noise_ids[i] = df.config.mask_token_id;
++    const emb_2d = try m.embed(noise_ids[0..bs]);
++    defer api.free(emb_2d);
++    const emb_3d = try api.reshape(emb_2d, &.{ 1, @intCast(bs), dim_c });
++    defer api.free(emb_3d);
++
++    // 2. Single 5-layer DFlash2 forward (layers 0..3 attend over full block; layer 4 computes only want_rows!).
++    const blk_hidden = try dflash_mod.forwardBlockPrefix(df, ctx, emb_3d, r.cache.pos, want_rows);
++    defer _ = mlx.mlx_array_free(blk_hidden);
++
++    // 3. Project draft rows [1..want_rows] through Mistral-5's target lm_head (FAST6/FAST8/BF16).
++    const draft_h_3d = try api.slice(blk_hidden, &.{ 0, 1, 0 }, &.{ 1, @intCast(want_rows), dim_c }, &.{ 1, 1, 1 });
++    defer api.free(draft_h_3d);
++    const draft_h_2d = try api.reshape(draft_h_3d, &.{ @intCast(want_drafts), dim_c });
++    defer api.free(draft_h_2d);
++    const raw_logits_2d = try m.lmHead(draft_h_2d);
++    defer api.free(raw_logits_2d);
++    const raw_logits_3d = try api.reshape(raw_logits_2d, &.{ 1, @intCast(want_drafts), @intCast(vocab) });
++    defer api.free(raw_logits_3d);
++
++    const has_xform = df.config.output_multiplier != 1.0 or df.config.logit_softcap > 0;
++    const draft_logits_3d = if (has_xform)
++        try dflash_mod.applyLogitTransforms(raw_logits_3d, df.config.output_multiplier, df.config.logit_softcap, m.s)
++    else
++        try api.retain(raw_logits_3d);
++    defer api.free(draft_logits_3d);
++
++    // 4a. Stochastic path (T > 0, e.g. Mistral 5's recommended T=1.0, min_p=0.005):
++    // Returns exact `Draft.logits` for 100% mathematically lossless Leviathan rejection sampling.
++    if (sampling_opt) |sampling| {
++        const suppress: ?[]const bool = if (sampling.suppress_mask) |mask| try api.hostResult(bool, mask, null) else null;
++        const host_logits = try api.hostResult(f32, draft_logits_3d, null);
++        if (host_logits.len < want_drafts * vocab) return error.SpecDecodeUnsupported;
++
++        var chosen_ids: [mtp.max_rows]u32 = undefined;
++        var raw_probs: [mtp.depth]f32 = undefined;
++        chosen_ids[0] = pending;
++        for (0..want_drafts) |i| {
++            const row = host_logits[i * vocab ..][0..vocab];
++            var q = try spec.FilteredRow.init(m.allocator, row, suppress, sampling);
++            defer q.deinit(m.allocator);
++            const u = spec.drawUniform(round_root, draw_base +% i, spec.DRAFT_DRAW_SALT);
++            const id = q.sample(row, suppress, u);
++            chosen_ids[i + 1] = id;
++            raw_probs[i] = @floatCast(std.math.clamp(q.probOf(row, suppress, id), 1e-6, 1.0 - 1e-6));
++        }
++
++        const k_star = if (jaynesBypassEnabled())
++            r.dflash.jaynes.chooseK(raw_probs[0..want_drafts])
++        else
++            want_drafts;
++        // Let Jaynes k* drive verify-bypass (k*==0) and upper cap, without starving high-acceptance chains.
++        const k_use: usize = if (k_star == 0) 1 else @min(want_drafts, @max(k_star, 4));
++        r.dflash.last_drafted = k_use;
++
++        const out_ids = try m.allocator.dupe(u32, chosen_ids[0 .. k_use + 1]);
++        errdefer m.allocator.free(out_ids);
++        const out_conf = try m.allocator.alloc(f32, k_use);
++        errdefer m.allocator.free(out_conf);
++        for (0..k_use) |i| {
++            const p_cal = r.dflash.jaynes.calibrate(raw_probs[i]);
++            out_conf[i] = probToLogit(p_cal);
++        }
++        if (k_star == 0 and jaynesBypassEnabled()) out_conf[0] = @min(out_conf[0], -2.5);
++        const out_logits = try m.allocator.dupe(f32, host_logits[0 .. k_use * vocab]);
++        return .{
++            .allocator = m.allocator,
++            .ids = out_ids,
++            .conf = out_conf,
++            .logits = out_logits,
++        };
++    }
++
++    // 4b. Greedy path (T = 0): DFlash2 CandidateSelector pairwise path scoring + Jaynes k*.
++    if (df.selector) |*sel| {
++        var prng = std.Random.DefaultPrng.init(0);
++        var path = try dflash_mod.selectPath(
++            m.allocator,
++            sel,
++            df.config.selector_top_k,
++            blk_hidden,
++            draft_logits_3d,
++            pending,
++            0.0,
++            prng.random(),
++            m.s,
++        );
++        defer path.deinit(m.allocator);
++
++        const k_star = if (jaynesBypassEnabled())
++            r.dflash.jaynes.chooseK(path.conf[0..want_drafts])
++        else
++            want_drafts;
++        // Let Jaynes k* drive verify-bypass (k*==0) while keeping wide candidates for high-confidence streaks.
++        const k_use: usize = if (k_star == 0) 1 else @min(want_drafts, @max(k_star, 4));
++        r.dflash.last_drafted = k_use;
++
++        const out_ids = try m.allocator.alloc(u32, k_use + 1);
++        errdefer m.allocator.free(out_ids);
++        out_ids[0] = pending;
++        @memcpy(out_ids[1 .. k_use + 1], path.ids[0..k_use]);
++
++        const out_conf = try m.allocator.alloc(f32, k_use);
++        errdefer m.allocator.free(out_conf);
++        for (0..k_use) |i| {
++            const p_cal = r.dflash.jaynes.calibrate(path.conf[i]);
++            out_conf[i] = probToLogit(p_cal);
++        }
++        if (k_star == 0 and jaynesBypassEnabled()) out_conf[0] = @min(out_conf[0], -2.5);
++        return .{
++            .allocator = m.allocator,
++            .ids = out_ids,
++            .conf = out_conf,
++        };
++    }
++
++    // Fallback when a v1 DFlash assistant has no CandidateSelector.
++    const argmax_ids = try api.argmaxAxis(draft_logits_3d, 2, false);
++    defer api.free(argmax_ids);
++    const argmax_u32 = try api.astype(argmax_ids, .uint32);
++    defer api.free(argmax_u32);
++    const picked = try api.hostResult(u32, argmax_u32, @intCast(vocab));
++
++    r.dflash.last_drafted = want_drafts;
++    const out_ids = try m.allocator.alloc(u32, want_drafts + 1);
++    errdefer m.allocator.free(out_ids);
++    out_ids[0] = pending;
++    @memcpy(out_ids[1 .. want_drafts + 1], picked[0..want_drafts]);
++    const out_conf = try m.allocator.alloc(f32, want_drafts);
++    for (out_conf) |*c| c.* = 0.8;
++    return .{
++        .allocator = m.allocator,
++        .ids = out_ids,
++        .conf = out_conf,
++    };
++}
+diff --git a/src/mistral5/mistral5_drafter.zig b/src/mistral5/mistral5_drafter.zig
+index 30b52ae..b0c889d 100644
+--- a/src/mistral5/mistral5_drafter.zig
++++ b/src/mistral5/mistral5_drafter.zig
+@@ -5,6 +5,7 @@ const trunk = @import("../trunk.zig");
+ const sampler = @import("../sampler.zig");
+ const dr = @import("../drafter_round.zig");
+ const mtp = @import("mistral5_mtp.zig");
++const m5_dflash = @import("mistral5_dflash.zig");
+ const model = @import("mistral5_model.zig");
+ const Trunk = trunk.Trunk;
+ const Ctx = trunk.ForwardCtx;
+@@ -36,7 +37,10 @@ pub const Hooks = struct {
+         return .{ .exact_rows = max_verify_rows, .block = mtp.depth };
+     }
+     pub fn drafterWindow(xfm: *Trunk) usize {
+-        return if (model.of(xfm)) |m| m.config.max_pos else |_| dr.default_drafter_window;
++        if (model.of(xfm)) |m| {
++            if (m.dflash) |df| if (df.config.sliding_window > 0) return df.config.sliding_window;
++            return m.config.max_pos;
++        } else |_| return dr.default_drafter_window;
+     }
+     pub fn vocab(xfm: *Trunk) usize {
+         return xfm.config.vocab_size;
+@@ -47,7 +51,9 @@ pub const Hooks = struct {
+ 
+     pub fn hasHandover(xfm: *Trunk, ctx: *Ctx) bool {
+         const m = model.of(xfm) catch return false;
+-        return m.request(ctx).hidden.ctx != null;
++        const r = m.request(ctx);
++        if (m.dflash != null) return r.dflash.isReady(r.cache.pos);
++        return r.hidden.ctx != null;
+     }
+ 
+     pub fn draft(xfm: *Trunk, ctx: *Ctx, t1: u32) !Draft {
+@@ -64,7 +70,10 @@ pub const Hooks = struct {
+         defer scope.end();
+         const prev_pp = @import("../mlx.zig").engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = 1, .total_rows = 1 });
+         defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
+-        const block = try mtp.draft(m, r, t1, limit orelse mtp.depth);
++        const block = if (m.dflash != null)
++            try m5_dflash.draft(m, r, t1, limit orelse mtp.depth)
++        else
++            try mtp.draft(m, r, t1, limit orelse mtp.depth);
+         if (meter) |timer| timer.mark(.stage);
+         return block;
+     }
+@@ -86,7 +95,10 @@ pub const Hooks = struct {
+         defer scope.end();
+         const prev_pp = @import("../mlx.zig").engine.setPassPhase(.{ .kind = .mtp_draft, .active_slots = 1, .total_rows = 1 });
+         defer _ = @import("../mlx.zig").engine.setPassPhase(prev_pp);
+-        const block = try mtp.draftSampled(m, r, t1, limit orelse mtp.depth, sampling, round_root, draw_base);
++        const block = if (m.dflash != null)
++            try m5_dflash.draftSampled(m, r, t1, limit orelse mtp.depth, sampling, round_root, draw_base)
++        else
++            try mtp.draftSampled(m, r, t1, limit orelse mtp.depth, sampling, round_root, draw_base);
+         if (meter) |timer| timer.mark(.stage);
+         return block;
+     }
+diff --git a/src/mistral5/mistral5_forward.zig b/src/mistral5/mistral5_forward.zig
+index 651f7c2..b85acf1 100644
+--- a/src/mistral5/mistral5_forward.zig
++++ b/src/mistral5/mistral5_forward.zig
+@@ -249,6 +249,69 @@ pub fn forwardCapture(m: *model.Model, r: *model.Request, embeddings: Arr, sink:
+     return run(m, r, null, embeddings, sink);
+ }
+ 
++pub const TapMode = enum {
++    /// Final-style wide residual readout with target final RMSNorm.
++    readout_norm,
++    /// Unnormalized sigmoid(read_logit)-weighted mix of the 3 streams (BF16).
++    readout_unnorm,
++    /// Next block's attention readout (or final readout on the last layer).
++    next_attn_read,
++    /// Stream 0 cast to BF16.
++    stream0,
++};
++
++pub const DflashTap = struct {
++    ids: []const u32,
++    out: []Arr,
++    mode: TapMode = .readout_norm,
++};
++
++fn readoutUnnorm(streams: Arr, read_logit: Arr, dim: c_int) !Arr {
++    const sh = api.getShape(streams);
++    const n_rows = sh[0];
++    const logits = try api.hostResult(f32, read_logit, null);
++    var gates: [3]f32 = undefined;
++    for (0..3) |s| gates[s] = 1.0 / (1.0 + @exp(-logits[s]));
++    var acc = api.none;
++    errdefer api.free(acc);
++    for (0..3) |s| {
++        const col0: c_int = @intCast(s * @as(usize, @intCast(dim)));
++        const sl = try api.slice(streams, &.{ 0, col0 }, &.{ n_rows, col0 + dim }, &.{ 1, 1 });
++        defer api.free(sl);
++        const g = try api.newData(&gates[s], &.{ 1, 1 }, .float32);
++        defer api.free(g);
++        const scaled = try api.binary(.multiply, sl, g);
++        defer api.free(scaled);
++        if (acc.ctx == null) {
++            acc = try api.retain(scaled);
++        } else {
++            const next = try api.binary(.add, acc, scaled);
++            api.free(acc);
++            acc = next;
++        }
++    }
++    defer api.free(acc);
++    return api.astype(acc, .bfloat16);
++}
++
++fn captureTap(m: *model.Model, streams: Arr, layer_idx: usize, mode: TapMode) !Arr {
++    const d: c_int = @intCast(m.config.dim);
++    return switch (mode) {
++        .readout_norm => wide.wideResidualReadout(streams, .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps }),
++        .readout_unnorm => readoutUnnorm(streams, m.weights.read_logit, d),
++        .next_attn_read => if (layer_idx + 1 < m.weights.blocks.len) blk: {
++            const next_w = &m.weights.blocks[layer_idx + 1];
++            break :blk wide.read(streams, .{ .logits = next_w.attention_connection.read_logit, .weight = next_w.attention_norm, .eps = m.config.norm_eps }, null);
++        } else wide.wideResidualReadout(streams, .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps }),
++        .stream0 => blk: {
++            const n_rows = api.getShape(streams)[0];
++            const s0 = try api.slice(streams, &.{ 0, 0 }, &.{ n_rows, d }, &.{ 1, 1 });
++            defer api.free(s0);
++            break :blk api.astype(s0, .bfloat16);
++        },
++    };
++}
++
+ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: Arr, sink: anytype) !Arr {
+     if (m.stream) |st| st.beginForward();
+     defer if (m.stream) |st| st.finishForward();
+@@ -258,14 +321,31 @@ fn run(m: *model.Model, r: *model.Request, groups: ?[]const Group, embeddings: A
+     defer api.free(streams);
+     var gdp_idx: usize = 0;
+     var dsa_idx: usize = 0;
+-    for (m.config.layerSlice(), m.weights.blocks) |spec, *weights| {
++    const tap: ?*DflashTap = if (groups == null) r.dflash_tap else null;
++    var tap_idx: usize = 0;
++    var final_reuse: Arr = api.none;
++    errdefer api.free(final_reuse);
++    const last_layer = m.weights.blocks.len - 1;
++    for (m.config.layerSlice(), m.weights.blocks, 0..) |spec, *weights, layer_i| {
+         var o: Ops = .{ .s = m.s };
+         defer o.deinit();
+         const cursor = if (spec.mixer == .gdp) &gdp_idx else &dsa_idx;
+         var b: Block = .{ .o = &o, .r = r, .batch = groups, .c = &m.config, .stream = m.stream, .streams = streams, .w = weights, .slot = cursor.* };
+         try block(&b, spec.ffn, sink);
+         cursor.* += 1;
++        if (tap) |t| {
++            if (tap_idx < t.ids.len and layer_i == t.ids[tap_idx]) {
++                const captured = try captureTap(m, streams, layer_i, t.mode);
++                api.free(t.out[tap_idx]);
++                t.out[tap_idx] = captured;
++                if (layer_i == last_layer and (t.mode == .readout_norm or t.mode == .next_attn_read)) {
++                    final_reuse = try api.retain(captured);
++                }
++                tap_idx += 1;
++            }
++        }
+     }
++    if (final_reuse.ctx != null) return final_reuse;
+     return wide.wideResidualReadout(streams, .{ .logits = m.weights.read_logit, .weight = m.weights.norm, .eps = m.config.norm_eps });
+ }
+ 
+diff --git a/src/mistral5/mistral5_load.zig b/src/mistral5/mistral5_load.zig
+index 4575b0c..8e84068 100644
+--- a/src/mistral5/mistral5_load.zig
++++ b/src/mistral5/mistral5_load.zig
+@@ -197,6 +197,49 @@ pub fn streamedSplit(io: std.Io, allocator: Allocator, model_dir: []const u8, co
+     return catalogResidentSplit(allocator, &cat, config, true, true, mtp, true);
+ }
+ 
++const dflash_mod = @import("../dflash.zig");
++const trunk_mod = @import("../trunk.zig");
++const tokenizer_mod = @import("../text/tokenizer.zig");
++const log = @import("../log.zig");
++const runtime = @import("mistral5_model.zig");
++
++/// When an external DFlash2 drafter is supplied (`--drafter`), skip loading the built-in 1.8 GB MTP head
++/// so DFlash2 costs zero extra memory over stock MTP.
++pub fn drafterChosen(_: std.Io, _: Allocator, config: *ModelConfig, drafter_dir: []const u8, no_drafter: bool, _: bool) !void {
++    if (!no_drafter and drafter_dir.len > 0) {
++        config.stream_mtp_head = false;
++    }
++}
++
++pub fn loadDflash(io: std.Io, allocator: Allocator, xfm: *trunk_mod.Trunk, dir: []const u8) !dflash_mod.DflashModel {
++    const m = try runtime.of(xfm);
++    const scope = api.enter(m.s);
++    defer scope.end();
++    const prev_own = api.engine.own_weights;
++    api.engine.own_weights = true;
++    defer api.engine.own_weights = prev_own;
++    return dflash_mod.loadDflashQuant(io, allocator, m.s, dir, 0);
++}
++
++pub fn bindDflash(_: Allocator, xfm: *trunk_mod.Trunk, d: *dflash_mod.DflashModel, _: trunk_mod.KVQuantConfig, _: *tokenizer_mod.Tokenizer) !bool {
++    const m = try runtime.of(xfm);
++    try d.bind(xfm);
++    if (d.config.target_layer_ids.len == 0 or d.config.target_layer_ids.len > @import("mistral5_dflash.zig").max_taps) {
++        return error.DflashTargetMismatch;
++    }
++    d.sliding_serving = false;
++    m.dflash = d;
++    m.mtp_enabled = false;
++    m.own.mtp_enabled = false;
++    log.info("[m5-dflash] Combo Engine active: 5L DFlash2 (block={d}, selector_top_k={d}, no_rope_mask=0x{x}, tap={s}) + Jaynes k* + Cooler exact verify\n", .{
++        d.config.block_size,
++        d.config.selector_top_k,
++        d.config.no_rope_layers_mask,
++        @tagName(@import("mistral5_dflash.zig").tapModeFromEnv()),
++    });
++    return true;
++}
++
+ const ManifestCollector = struct {
+     arena: Allocator,
+     keys: std.StringHashMapUnmanaged(void) = .empty,
+diff --git a/src/mistral5/mistral5_model.zig b/src/mistral5/mistral5_model.zig
+index 0123295..7a6679d 100644
+--- a/src/mistral5/mistral5_model.zig
++++ b/src/mistral5/mistral5_model.zig
+@@ -12,6 +12,8 @@ const vision_mod = @import("mistral5_vision.zig");
+ const load_mod = @import("mistral5_load.zig");
+ const stream_mod = @import("mistral5_stream.zig");
+ const offload = @import("mistral5_offload.zig");
++const dflash_mod = @import("../dflash.zig");
++const m5_dflash = @import("mistral5_dflash.zig");
+ const expectError = @import("../test_expect.zig").expectError;
+ const Arr = api.Arr;
+ const Allocator = std.mem.Allocator;
+@@ -93,6 +95,8 @@ pub const Request = struct {
+     offload_rt: ?*offload.Runtime = null,
+     offload_slot: ?u8 = null,
+     last_kvp_restored_entry: u64 = 0,
++    dflash: m5_dflash.ReqState = .{},
++    dflash_tap: ?*fwd.DflashTap = null,
+ 
+     pub fn init(_: Allocator, _: usize) !Request {
+         return .{};
+@@ -174,6 +178,8 @@ pub const Request = struct {
+ 
+     pub fn reset(self: *Request) void {
+         self.dropVerify();
++        self.dflash_tap = null;
++        self.dflash.reset();
+         api.free(self.hidden);
+         self.hidden = api.none;
+         self.cache.reset();
+@@ -216,6 +222,9 @@ pub const Request = struct {
+         api.free(self.hidden);
+         self.hidden = v.hidden;
+         v.hidden = api.none;
++        self.dflash_tap = null;
++        self.dflash.clearTapOut();
++        self.dflash.clearVerifyTaps();
+         self.dropVerify();
+         if (self.offload_rt) |rt| {
+             if (self.offload_slot) |slot| rt.truncateSlot(slot, mark_pos, mark_pos -| 1) catch {};
+@@ -358,6 +367,7 @@ pub const Model = struct {
+     weights: schema.ModelWeights,
+     stream: ?*stream_mod.StreamEngine = null,
+     kv_offload: ?*offload.Runtime = null,
++    dflash: ?*dflash_mod.DflashModel = null,
+     s: api.Stream,
+     mtp_enabled: bool,
+     plain_keep_hidden: bool = true,
+@@ -476,6 +486,10 @@ pub const Model = struct {
+ 
+     pub fn deinit(self: *Model) void {
+         self.own.deinit();
++        if (self.dflash) |df| {
++            df.deinit();
++            self.allocator.destroy(df);
++        }
+         if (self.kv_offload) |rt| rt.destroy();
+         if (self.stream) |st| st.deinit();
+         self.weights.deinit(self.allocator);
+@@ -684,9 +698,9 @@ pub const Model = struct {
+ 
+     fn greedyEnabled(self: *const Model) bool {
+         const mode = self.weights.output.mode;
+-        // MTP can enter the lazy plain pipeline between verify rounds. Keep
+-        // its handover on the full-logit path, including the embedding read.
+-        return !self.mtp_enabled and self.greedy_head and self.config.vocab_size == 262144 and (mode == .fast6_g1 or mode == .fast8);
++        // MTP/DFlash can enter the lazy plain pipeline between verify rounds. Keep
++        // their handover on the full-logit path, including the embedding read.
++        return !self.mtp_enabled and self.dflash == null and self.greedy_head and self.config.vocab_size == 262144 and (mode == .fast6_g1 or mode == .fast8);
+     }
+ 
+     fn reserveForward(self: *Model, r: *Request, n: usize) !void {
+@@ -709,8 +723,12 @@ pub const Model = struct {
+         if (r.verify) |*v| {
+             if (v.recorded or n != v.n) return error.SpecDecodeUnsupported;
+         }
++        const base_pos = r.cache.pos;
++        m5_dflash.prepareForward(self, r);
++        defer r.dflash_tap = null;
+         const h = try fwd.forward(self, r, emb);
+         defer api.free(h);
++        try m5_dflash.afterForward(self, r, n, base_pos, r.verify != null);
+         try self.updateHistory(r, emb, h, n, rest, mtp.prime);
+         try r.cache.advance(n);
+         if (n > 1 and rest == 0 and r.verify == null) {
+@@ -748,6 +766,7 @@ pub const Model = struct {
+     fn finishRecorded(self: *Model, r: *Request, accepted: usize, comptime predict: anytype) !void {
+         const v = &r.verify.?;
+         const pos = try v.commitPos(accepted);
++        try m5_dflash.finishVerify(self, r, accepted, v.mark_pos);
+         try self.primeAt(r, v.mark_pos, v.emb_seq, v.hidden_seq, accepted + 1, 0, predict);
+         // Once a prefix has been replayed in place, abort cannot undo it.
+         errdefer r.reset();
+diff --git a/src/mistral5/mistral5_mtp.zig b/src/mistral5/mistral5_mtp.zig
+index 5f9455d..97b1088 100644
+--- a/src/mistral5/mistral5_mtp.zig
++++ b/src/mistral5/mistral5_mtp.zig
+@@ -22,8 +22,9 @@ pub const depth: usize = 7;
+ pub const max_rows: usize = depth + 1;
+ 
+ pub fn headOf(xfm: *Trunk, enabled: bool, _: ?*anyopaque) ?Head {
+-    if (!enabled) return null;
+     const model = xfm.arch_state.mistral5.model orelse return null;
++    if (model.dflash != null) return xfm;
++    if (!enabled) return null;
+     return if (model.mtp_enabled) xfm else null;
+ }
+ 
+@@ -34,6 +35,11 @@ pub fn drafterDiag() @import("../drafter_rows.zig").Diag {
+ }
+ 
+ pub fn soloCostPriors(xfm: *const Trunk) ?@import("../drafter_rows.zig").CostPriors {
++    if (xfm.arch_state.mistral5.model) |m| {
++        if (m.dflash != null) {
++            return .{ .plain_ms = 19.2, .step_ms = 3.0, .draft_ms = 3.8 };
++        }
++    }
+     if (!xfm.config.expert_resident) return null;
+     return if (xfm.config.hidden_size <= 4096)
+         .{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 }
+diff --git a/src/mistral5/mistral5_sched.zig b/src/mistral5/mistral5_sched.zig
+index 6eb84a4..3c3fc75 100644
+--- a/src/mistral5/mistral5_sched.zig
++++ b/src/mistral5/mistral5_sched.zig
+@@ -63,7 +63,9 @@ pub fn batches(config: *const Config) bool {
+ }
+ 
+ pub fn modelBatches(xfm: *const Trunk) bool {
+-    return batches(&xfm.config) and (model.of(xfm) catch null) != null;
++    const m = model.of(xfm) catch return false;
++    if (m.dflash != null) return false;
++    return batches(&xfm.config);
+ }
+ 
+ pub fn rowCap(config: *const Config) ?usize {
+@@ -91,6 +93,9 @@ pub fn packedMaxTokens(xfm: *const Trunk) usize {
+ 
+ pub fn packedPrefillEligible(slot: *const Slot) bool {
+     const xfm = @import("../arch/handle.zig").trunk(slot.model.handle orelse return false);
++    if (model.of(xfm)) |m| {
++        if (m.dflash != null) return false;
++    } else |_| {}
+     if (slot.full_prompt.len == 0 or slot.full_prompt.len > packedMaxTokens(xfm)) return false;
+     if (slot.cancelled.load(.acquire) or slot.cached_tokens != 0 or slot.cache.step != 0) return false;
+     if (slot.vision_embeddings != null or slot.deferred_media != null or slot.media_start != null or
+diff --git a/src/mistral5/mistral5_state.zig b/src/mistral5/mistral5_state.zig
+index a7ef9e1..7411e9e 100644
+--- a/src/mistral5/mistral5_state.zig
++++ b/src/mistral5/mistral5_state.zig
+@@ -93,7 +93,7 @@ pub const State = struct {
+     }
+ 
+     pub fn specRollsBack(self: *const State) bool {
+-        return if (self.model) |m| m.mtp_enabled else false;
++        return if (self.model) |m| (m.mtp_enabled or m.dflash != null) else false;
+     }
+ };
+ 
+diff --git a/src/model.zig b/src/model.zig
+index 5caaf46..21f1451 100644
+--- a/src/model.zig
++++ b/src/model.zig
+@@ -1346,8 +1346,8 @@ pub const ModelConfig = struct {
+             self.max_concurrent,
+             @intFromBool(self.adaptive_tp),
+             @intFromBool(self.kv_offload_active),
+-            wired_limit_bytes,
+-            wired_margin_bytes,
++            if (std.c.getenv("SUSHI_TP_ATTN_SPLITS") != null or std.c.getenv("SUSHI_TP_MOE_SPLITS") != null) 0 else wired_limit_bytes,
++            if (std.c.getenv("SUSHI_TP_ATTN_SPLITS") != null or std.c.getenv("SUSHI_TP_MOE_SPLITS") != null) 0 else wired_margin_bytes,
+             tp_sum_off,
+             ordered_rs,
+             force_ring,
+diff --git a/src/model_load.zig b/src/model_load.zig
+index 8ee19b4..53f70c5 100644
+--- a/src/model_load.zig
++++ b/src/model_load.zig
+@@ -903,7 +903,7 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
+     const mtp = settings.mtpChoiceFor(params.mtp, params.config);
+     const mtp_streaming_off = settings.mtpDefaultOffUnderStreaming(mtp, params.config.expert_streaming, params.config.stream_mtp_head);
+     const mtp_off = mtp_streaming_off or head_missing;
+-    const mtp_enabled = mtp.on and !mtp_off and !arch_config.fact(params.config, "no_mtp_head");
++    var mtp_enabled = mtp.on and !mtp_off and !arch_config.fact(params.config, "no_mtp_head");
+     if (!arch_config.fact(params.config, "no_mtp_head")) {
+         var mtp_line: [192]u8 = undefined;
+         log.info("{s}\n", .{settings.mtpLoadLine(
+@@ -938,6 +938,11 @@ pub fn doLoadOnInferenceThread(sch: *Scheduler, params: anytype) !void {
+     weights_mod.restoreRoundCostTable(sch.allocator, sch.io, params.config, params.model_dir, xfm_ptr);
+     sch.drafter_block_size = 0;
+     txn.dflash_ptr = try weights_mod.loadAndBindDflash(sch.io, sch.allocator, params.config, xfm_ptr, drafter_dir, kv_quant_config, params.tok, &sch.drafter_block_size);
++    if (comptime @hasField(@TypeOf(xfm_ptr.arch_state), "mistral5")) {
++        if (xfm_ptr.arch_state.mistral5.model) |m5| if (m5.dflash != null) {
++            mtp_enabled = true;
++        };
++    }
+ 
+     const mtp_cost_surface: spec_kind.MtpCostSurface = .generic;
+     txn.aux_head = arch_load.loadHead(sch.io, sch.allocator, params.model_dir, params.config, xfm_ptr, mtp_enabled);
+diff --git a/src/model_load/weights.zig b/src/model_load/weights.zig
+index f269bbd..ba7c5d4 100644
+--- a/src/model_load/weights.zig
++++ b/src/model_load/weights.zig
+@@ -372,7 +372,9 @@ pub fn loadAndBindDflash(
+         log.err("Drafter at {s} is not a DFlash assistant (its config lacks block_size, mask_token_id and target_layer_ids)\n", .{drafter_dir});
+         return error.UnsupportedDrafter;
+     }
+-    if (!drafter_mod.supportsDflash(xfm)) {
++    const is_m5_combo = comptime @hasField(@TypeOf(xfm.arch_state), "mistral5");
++    const m5_native_dflash = if (is_m5_combo) xfm.arch_state.mistral5.model != null else false;
++    if (!m5_native_dflash and !drafter_mod.supportsDflash(xfm)) {
+         log.err("DFlash assistant at {s} refused: {s} models have no DFlash2 drafter\n", .{ drafter_dir, config.model_type });
+         return error.DrafterUnsupported;
+     }
+@@ -394,6 +396,11 @@ pub fn loadAndBindDflash(
+         log.err("--drafter: a DFlash2 assistant serves {s} only\n", .{arch_packs.dflash_targets_and});
+         return error.DflashTargetMismatch;
+     }
++    if (m5_native_dflash) {
++        // Mistral-5 Model owns `d` and serves it through `mistral5_drafter.zig` (`drafter_round.zig`).
++        drafter_block_size.* = d.config.block_size;
++        return null;
++    }
+     const wide_lane = dflash_mod.wideVerifyLaneAvailable();
+     const block_cap = dflash_mod.blockCapForMachine(chip_mod.chipBrand());
+     drafter_block_size.* = dflash_mod.resolveBlockSize(d.config.block_size, wide_lane, block_cap.cap);
+diff --git a/src/pack_index.zig b/src/pack_index.zig
+index 9a5522f..ad7d808 100644
+--- a/src/pack_index.zig
++++ b/src/pack_index.zig
+@@ -491,7 +491,8 @@ pub fn validateTileOrderCatalog(catalog: *const CheckpointCatalog, order: @impor
+             if (seen_major and seen_pack) return error.Exl3TileOrderMixed;
+             if (parsed.tileOrder() != order) return error.Exl3TileOrderMismatch;
+             if (entry.ndim > 5) return error.Exl3GroupGeometry;
+-            _ = try exl3.group_layout.trellisRate(order, entry.shapeSlice(), if (parsed.projection == 2) inter else hidden, if (parsed.projection == 2) hidden else inter);
++            const presliced_tp = if (std.c.getenv("SUSHI_TP_PRESLICED_EXPERTS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
++            if (!presliced_tp) _ = try exl3.group_layout.trellisRate(order, entry.shapeSlice(), if (parsed.projection == 2) inter else hidden, if (parsed.projection == 2) hidden else inter);
+         }
+         if (holds) try exl3.shardTileOrderAgrees(order, shard.metaValue("tile_order"));
+     }
+diff --git a/src/spec/planner.zig b/src/spec/planner.zig
+index 9aaf8a5..5f2488d 100644
+--- a/src/spec/planner.zig
++++ b/src/spec/planner.zig
+@@ -2,6 +2,7 @@
+ //! solo verify-width policy (`SoloPolicy`), and grouped width allocator / scheduler state
+ //! (`GroupSchedState`, `allocateGroupWidths*`, `pickPlannedTemplate`, `TemplateList`).
+ const std = @import("std");
++const builtin = @import("builtin");
+ const cost_model = @import("cost_model.zig");
+ const mtp_lookup = @import("../mtp_lookup.zig");
+ const spec_types = @import("types.zig");
+@@ -224,8 +225,29 @@ pub const SoloPolicy = struct {
+     group_prior_hits: f32 = group_prior_init,
+     group_prior_trials: f32 = 1.0,
+     group_accept_prior: f32 = group_prior_init,
++    /// E.T. Jaynes Ch. 2 & Ch. 6 discounted Beta-Binomial posterior (`gamma = 0.88`, prior `Beta(2.8, 1.2)`).
++    jaynes_alpha: f32 = 2.8,
++    jaynes_beta: f32 = 1.2,
+     range: Range = .{ .max_rows = spec_types.default_block + 1 },
+ 
++    fn jaynesSpecEnabled() bool {
++        if (builtin.is_test) return false;
++        const Cache = struct {
++            var state: std.atomic.Value(u8) = .init(0); // 0=unset, 1=off, 2=on
++        };
++        const cur = Cache.state.load(.monotonic);
++        if (cur != 0) return cur == 2;
++        const on: bool = blk: {
++            const raw = std.c.getenv("SUSHI_DSV41_JAYNES") orelse std.c.getenv("SUSHI_JAYNES_SPEC") orelse break :blk true;
++            const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
++            if (s.len == 0) break :blk true;
++            if (std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off")) break :blk false;
++            break :blk true;
++        };
++        Cache.state.store(if (on) 2 else 1, .monotonic);
++        return on;
++    }
++
+     const group_prior_init: f32 = 0.75;
+     const group_prior_min: f32 = 0.05;
+     const group_prior_max: f32 = 0.98;
+@@ -235,11 +257,20 @@ pub const SoloPolicy = struct {
+         return initWithPriors(bounds, block_drafts, null);
+     }
+ 
++    fn fastBackoffDisabled() bool {
++        if (builtin.is_test) return false;
++        const raw = std.c.getenv("SUSHI_DSV41_FAST_BACKOFF") orelse return false;
++        const s = std.mem.trim(u8, std.mem.span(raw), " \t\r\n");
++        return std.mem.eql(u8, s, "0") or std.ascii.eqlIgnoreCase(s, "false") or std.ascii.eqlIgnoreCase(s, "off");
++    }
++
+     pub fn initWithPriors(bounds: spec_types.Bounds, block_drafts: u32, priors: ?cost_model.SoloCostPriors) SoloPolicy {
+         var p: SoloPolicy = .{ .range = Range.of(bounds, block_drafts) };
+         if (priors) |pr| {
+             p.cost = cost_model.SoloCost.fromPriors(pr);
+-            if (!p.isStreamedCost()) p.gate = cost_model.EpisodeGate.init(resident_gate_cfg);
++            if (!p.isStreamedCost() or fastBackoffDisabled()) p.gate = cost_model.EpisodeGate.init(resident_gate_cfg);
++        } else if (fastBackoffDisabled()) {
++            p.gate = cost_model.EpisodeGate.init(resident_gate_cfg);
+         }
+         return p;
+     }
+@@ -316,9 +347,12 @@ pub const SoloPolicy = struct {
+         var p: [MAX_DRAFTS]f32 = undefined;
+         const n = @min(conf.len, p.len);
+         const split_tail = !self.isStreamedCost();
++        const use_jaynes = jaynesSpecEnabled();
++        const theta_hat: f32 = self.jaynes_alpha / (self.jaynes_alpha + self.jaynes_beta);
+         for (conf[0..n], p[0..n], 0..) |c, *o, k| {
+             const cal = if (k == 0 or !split_tail) &self.calib else &self.calib_tail;
+-            o.* = cal.probability(sigmoidF32(c));
++            const p_bin = cal.probability(sigmoidF32(c));
++            o.* = if (use_jaynes) std.math.clamp(0.85 * p_bin + 0.15 * theta_hat, 0.0, 1.0) else p_bin;
+         }
+         const m = @min(n, self.range.max_rows - 1);
+         const costs = self.cost.costs();
+@@ -372,7 +406,16 @@ pub const SoloPolicy = struct {
+         const pld_extended_full = n > 0 and verified > 1 + n and accepted >= n;
+         const stage_accepted: u32 = @min(accepted, @as(u32, @intCast(n)));
+         self.updateDraftLadder(stage_accepted, !pld_extended_full);
+-        if (verified > 1) self.observeCalib(p[0..n], verified - 1, accepted);
++        if (verified > 1) {
++            self.observeCalib(p[0..n], verified - 1, accepted);
++            const drafted: u32 = @min(verified - 1, @as(u32, @intCast(n)));
++            if (drafted > 0) {
++                const acc_clamped: u32 = @min(accepted, drafted);
++                const g: f32 = 0.88;
++                self.jaynes_alpha = g * self.jaynes_alpha + (1.0 - g) * 2.8 + @as(f32, @floatFromInt(acc_clamped));
++                self.jaynes_beta = g * self.jaynes_beta + (1.0 - g) * 1.2 + @as(f32, @floatFromInt(@intFromBool(acc_clamped < drafted)));
++            }
++        }
+     }
+ 
+     pub fn observeGroupPrior(self: *SoloPolicy, hits: f32, trials: f32) void {
+diff --git a/src/tp.zig b/src/tp.zig
+index adb05ba..aca1bd4 100644
+--- a/src/tp.zig
++++ b/src/tp.zig
+@@ -1340,6 +1340,28 @@ fn allGatherBytesDisposition(err: anyerror, failed_or_cancelled: bool, voted_abo
+ 
+ /// Variable-length byte `allGather` across all ranks (`[0 .. size - 1]`), rejecting any rank payload above
+ /// `max_peer_bytes` before allocating. When `!tp.on()` (or TP1), returns an owned copy of `local` at rank 0.
++pub fn replicateAttn() bool {
++    return slice_plan.SlicePlan.replicateAttn();
++}
++
++pub fn engramOwnerRank() ?u32 {
++    const raw = std.c.getenv("SUSHI_TP_ENGRAM_OWNER") orelse return null;
++    return std.fmt.parseInt(u32, std.mem.trim(u8, std.mem.span(raw), " \t\r\n"), 10) catch null;
++}
++
++pub fn skipLocalEngramFiles() bool {
++    const owner = engramOwnerRank() orelse return false;
++    const my_rk: u32 = if (on()) rank else (if (std.c.getenv("MLX_RANK")) |r| (std.fmt.parseInt(u32, std.mem.span(r), 10) catch 0) else 0);
++    return my_rk != owner;
++}
++
++pub fn broadcastBytes(buf: []u8, root: u32) !void {
++    if (buf.len == 0) return;
++    try waitWorkerIdle();
++    var g = &(grp orelse return error.TpNotInitialized);
++    try g.broadcast(buf.ptr, buf.len, root);
++}
++
+ pub fn allGatherBytes(gpa: std.mem.Allocator, local: []const u8, max_peer_bytes: usize) !GatheredBytes {
+     if (isLost()) return error.TpLost;
+     if (!configured() or !on()) {
+diff --git a/src/tp/jaccl.zig b/src/tp/jaccl.zig
+index 1091b04..cd334d8 100644
+--- a/src/tp/jaccl.zig
++++ b/src/tp/jaccl.zig
+@@ -13,6 +13,7 @@ const wide = @import("jaccl/wide.zig");
+ const mesh_fixed = @import("jaccl/mesh_fixed.zig");
+ const mesh = @import("jaccl/mesh.zig");
+ const ring = @import("jaccl/ring.zig");
++const tcp_group = @import("jaccl/tcp_group.zig");
+ 
+ pub const c = common.c;
+ 
+@@ -140,6 +141,7 @@ pub const sumFourFixed = mesh_fixed.sumFourFixed;
+ 
+ pub const MeshGroup = mesh.MeshGroup;
+ pub const RingGroup = ring.RingGroup;
++pub const TcpGroup = tcp_group.TcpGroup;
+ 
+ // ── Unified JacclGroup Public API ──────────────────────────────────────────
+ 
+@@ -150,6 +152,7 @@ pub const JacclGroup = struct {
+     backend: union(enum) {
+         mesh: MeshGroup,
+         ring: RingGroup,
++        tcp: TcpGroup,
+     },
+ 
+     /// Launch-time formation: waits `DEFAULT_COORD_DEADLINE_MS` for ranks that are still loading.
+@@ -176,6 +179,15 @@ pub const JacclGroup = struct {
+         ordered_rs: bool,
+         opts: FormOptions,
+     ) !JacclGroup {
++        if (std.c.getenv("SUSHI_TP_TCP")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
++            const t = try TcpGroup.init(allocator, rank, world_size, opts);
++            return .{
++                .allocator = allocator,
++                .rank = rank,
++                .world_size = t.size,
++                .backend = .{ .tcp = t },
++            };
++        };
+         var matrix = try loadDevicesJson(allocator, ibv_devices_json);
+         defer matrix.deinit();
+ 
+@@ -215,6 +227,7 @@ pub const JacclGroup = struct {
+         switch (self.backend) {
+             .mesh => |*m| m.deinit(),
+             .ring => |*r| r.deinit(),
++            .tcp => |*t| t.deinit(),
+         }
+         self.* = undefined;
+     }
+@@ -223,6 +236,7 @@ pub const JacclGroup = struct {
+         switch (self.backend) {
+             .mesh => |*m| m.failure.cancel(),
+             .ring => |*r| r.failure.cancel(),
++            .tcp => |*t| t.failure.cancel(),
+         }
+     }
+ 
+@@ -230,6 +244,7 @@ pub const JacclGroup = struct {
+         return switch (self.backend) {
+             .mesh => |*m| m.failure.isFailed() or m.failure.isCancelled(),
+             .ring => |*r| r.failure.isFailed() or r.failure.isCancelled(),
++            .tcp => |*t| t.failure.isFailed() or t.failure.isCancelled(),
+         };
+     }
+ 
+@@ -250,6 +265,7 @@ pub const JacclGroup = struct {
+                 for (r.left) |*cn| cn.timeout_ns = timeout_ns;
+                 for (r.right) |*cn| cn.timeout_ns = timeout_ns;
+             },
++            .tcp => {},
+         }
+     }
+ 
+@@ -283,6 +299,7 @@ pub const JacclGroup = struct {
+                     cn.peer_closed_ctx = closed_ctx;
+                 }
+             },
++            .tcp => |*t| t.allow_idle_wait = enable,
+         }
+     }
+ 
+@@ -298,17 +315,24 @@ pub const JacclGroup = struct {
+         return switch (self.backend) {
+             .mesh => |*m| &m.side_channel,
+             .ring => |*r| &r.side_channel,
++            .tcp => unreachable,
+         };
+     }
+ 
+     /// Ends a formation begun with `commit_later`, after the caller's own exchanges. Refused when the formation
+     /// was cancelled or ran past its deadline meanwhile: the caller then tears the group down.
+     pub fn commit(self: *JacclGroup) !void {
+-        try self.sideChannel().endFormation();
++        switch (self.backend) {
++            .tcp => return,
++            else => try self.sideChannel().endFormation(),
++        }
+     }
+ 
+     pub fn sideAllGather(self: *JacclGroup, src: []const u8, dst: []u8) !void {
+-        try self.sideChannel().allGather(src, dst);
++        switch (self.backend) {
++            .tcp => |*t| try t.allGather(src.ptr, dst.ptr, src.len),
++            else => try self.sideChannel().allGather(src, dst),
++        }
+     }
+ 
+     pub fn allSum(self: *JacclGroup, dt: DType, in_ptr: [*]const u8, out_ptr: [*]u8, count: usize) !void {
+@@ -325,6 +349,7 @@ pub const JacclGroup = struct {
+                     try r.allSum(c_dt, in_ptr, out_ptr, count);
+                     if (ready) |sig| sig.fire();
+                 },
++                .tcp => |*t| try t.allSumWithSignal(c_dt, in_ptr, out_ptr, count, ready),
+             },
+         }
+     }
+@@ -335,6 +360,7 @@ pub const JacclGroup = struct {
+         switch (self.backend) {
+             .mesh => |*m| try m.allSum(.bf16, ip, op, count),
+             .ring => |*r| try r.allSum(.bf16, ip, op, count),
++            .tcp => |*t| try t.allSumWithSignal(.bf16, ip, op, count, null),
+         }
+     }
+ 
+@@ -344,6 +370,7 @@ pub const JacclGroup = struct {
+         switch (self.backend) {
+             .mesh => |*m| try m.allSum(.u32, ip, op, count),
+             .ring => |*r| try r.allSum(.u32, ip, op, count),
++            .tcp => |*t| try t.allSumWithSignal(.u32, ip, op, count, null),
+         }
+     }
+ 
+@@ -360,6 +387,7 @@ pub const JacclGroup = struct {
+                 try r.allGather(in_ptr, out_ptr, elem_bytes);
+                 if (ready) |sig| sig.fire();
+             },
++            .tcp => |*t| try t.allGatherWithSignal(in_ptr, out_ptr, elem_bytes, ready),
+         }
+     }
+ 
+@@ -458,6 +486,7 @@ pub const JacclGroup = struct {
+                 if (m.wide_rdma_enabled and max_len >= WIDE_MIN_BYTES) try m.ensureWideBuffers();
+             },
+             .ring => {},
++            .tcp => {},
+         }
+     }
+ 
+@@ -465,6 +494,7 @@ pub const JacclGroup = struct {
+         switch (self.backend) {
+             .mesh => |*m| try m.allGatherVar(local, data, offsets, lens),
+             .ring => |*r| try r.allGatherVar(local, data, offsets, lens),
++            .tcp => |*t| try t.allGatherVar(local, data, offsets, lens),
+         }
+     }
+ 
+diff --git a/src/tp/jaccl/tcp_group.zig b/src/tp/jaccl/tcp_group.zig
+new file mode 100644
+index 0000000..97a62e5
+--- /dev/null
++++ b/src/tp/jaccl/tcp_group.zig
+@@ -0,0 +1,511 @@
++//! High-speed direct Thunderbolt TCP mesh collective backend for Cooler-native Tensor Parallel (`SUSHI_TP_TCP=1`).
++//!
++//! Plugs directly into `JacclGroup.backend.tcp` so Sushi's entire Cooler TP stack
++//! (Metal `coherent(system)` hardware GPU fences, SPSC `qos_user_interactive` worker thread,
++//! `route_spec`, `dsv41_plan`, DSpark MTP, on-the-fly asymmetric weight slicing) works natively
++//! over Thunderbolt 5 TCP without requiring Recovery Mode `rdma_ctl enable`.
++//!
++//! Topology & macOS Local Network Privacy bypass:
++//!   `SUSHI_TP_TCP_PEERS=<ip0>:<port0>,<ip1>:<port1>[,<ip2>:<port2>...]`
++//!   For every pair (a, b) with a < b: rank `a` calls `connect()` to rank `b`, and rank `b` calls `accept()`.
++//!   Putting Mac 3 = rank 0, Mac 2 = rank 1, Mac 1 = rank 2 ensures Mac 1 ONLY accepts inbound
++//!   Thunderbolt connections and NEVER initiates outbound connect()!
++
++const std = @import("std");
++const log = @import("../../log.zig");
++const common = @import("common.zig");
++const reduce = @import("reduce.zig");
++const mesh_fixed = @import("mesh_fixed.zig");
++const side_channel = @import("side_channel.zig");
++
++const DType = common.DType;
++const MAX_PEERS = common.MAX_PEERS;
++const FailureState = common.FailureState;
++const ReadySignal = mesh_fixed.ReadySignal;
++const FormOptions = side_channel.FormOptions;
++
++const CHUNK_BYTES: usize = 256 * 1024;
++const HELLO_MAGIC: u32 = 0x54505431; // "TPT1"
++
++const HelloPkt = extern struct {
++    magic: u32 = HELLO_MAGIC,
++    rank: u32 = 0,
++};
++
++const PeerAddr = struct {
++    ip: [4]u8,
++    port: u16,
++};
++
++fn parseIpPort(s: []const u8) !PeerAddr {
++    const trimmed = std.mem.trim(u8, s, " \t\r\n");
++    const colon = std.mem.lastIndexOfScalar(u8, trimmed, ':') orelse return error.JacclInvalidCoord;
++    const ip_str = trimmed[0..colon];
++    const port = std.fmt.parseInt(u16, trimmed[colon + 1 ..], 10) catch return error.JacclInvalidCoord;
++    var ip: [4]u8 = undefined;
++    var it = std.mem.splitScalar(u8, ip_str, '.');
++    for (0..4) |i| {
++        const part = it.next() orelse return error.JacclInvalidCoord;
++        ip[i] = std.fmt.parseInt(u8, part, 10) catch return error.JacclInvalidCoord;
++    }
++    if (it.next() != null) return error.JacclInvalidCoord;
++    return .{ .ip = ip, .port = port };
++}
++
++fn parsePeersEnv(out: *[MAX_PEERS]PeerAddr) !usize {
++    const raw_p = std.c.getenv("SUSHI_TP_TCP_PEERS") orelse return error.JacclNoValidTopology;
++    const raw = std.mem.span(raw_p);
++    var count: usize = 0;
++    var it = std.mem.splitScalar(u8, raw, ',');
++    while (it.next()) |tok| {
++        if (std.mem.trim(u8, tok, " \t\r\n").len == 0) continue;
++        if (count >= MAX_PEERS) return error.JacclWorldSizeMismatch;
++        out[count] = try parseIpPort(tok);
++        count += 1;
++    }
++    if (count < 2) return error.JacclNoValidTopology;
++    return count;
++}
++
++fn makeSockAddr(p: PeerAddr) std.posix.sockaddr.in {
++    return .{
++        .family = std.posix.AF.INET,
++        .port = std.mem.nativeToBig(u16, p.port),
++        .addr = @bitCast(p.ip),
++    };
++}
++
++fn tuneSocket(fd: c_int) void {
++    const one: c_int = 1;
++    _ = std.c.setsockopt(fd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one), @sizeOf(c_int));
++    const SO_NOSIGPIPE: c_int = 0x1022;
++    _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, SO_NOSIGPIPE, std.mem.asBytes(&one), @sizeOf(c_int));
++    _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.KEEPALIVE, std.mem.asBytes(&one), @sizeOf(c_int));
++    const buf_sz: c_int = 2 * 1024 * 1024;
++    _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDBUF, std.mem.asBytes(&buf_sz), @sizeOf(c_int));
++    _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVBUF, std.mem.asBytes(&buf_sz), @sizeOf(c_int));
++}
++
++fn writeAll(fd: c_int, data: []const u8) !void {
++    var off: usize = 0;
++    var retries: u32 = 0;
++    while (off < data.len) {
++        const n = std.c.write(fd, data.ptr + off, data.len - off);
++        if (n > 0) {
++            off += @intCast(n);
++            retries = 0;
++            continue;
++        }
++        const err = std.c._errno().*;
++        if (n < 0 and err == @intFromEnum(std.posix.E.INTR)) continue;
++        if (n < 0 and (err == @intFromEnum(std.posix.E.AGAIN) or err == @intFromEnum(std.posix.E.NOBUFS)) and retries < 500) {
++            retries += 1;
++            var ts = std.c.timespec{ .sec = 0, .nsec = 1 * 1000 * 1000 };
++            _ = std.c.nanosleep(&ts, null);
++            continue;
++        }
++        log.err("[jaccl-tcp] writeAll fail fd={d} errno={d} n={d} off={d}/{d}\n", .{ fd, err, n, off, data.len });
++        return error.JacclIoFailed;
++    }
++}
++
++fn readSpinUs() u64 {
++    const raw_p = std.c.getenv("SUSHI_TP_TCP_SPIN_US") orelse return 1500;
++    return std.fmt.parseInt(u64, std.mem.trim(u8, std.mem.span(raw_p), " \t\r\n"), 10) catch 1500;
++}
++
++fn readAll(fd: c_int, data: []u8, failure: *FailureState, allow_idle_wait: bool) !void {
++    var off: usize = 0;
++    if (!allow_idle_wait) {
++        const spin_us = readSpinUs();
++        if (spin_us > 0) {
++            const MSG_DONTWAIT: c_int = 0x80; // macOS BSD MSG_DONTWAIT
++            const deadline_ms: i64 = side_channel.monotonicMs() + @as(i64, @intCast(@max(@as(u64, 1), (spin_us + 999) / 1000)));
++            var iters: usize = 0;
++            while (off < data.len) {
++                const n = std.c.recv(fd, data.ptr + off, data.len - off, MSG_DONTWAIT);
++                if (n > 0) {
++                    off += @intCast(n);
++                    continue;
++                }
++                if (n == 0) return error.JacclPeerClosed;
++                const err = std.c._errno().*;
++                if (err == @intFromEnum(std.posix.E.INTR)) continue;
++                if (err == @intFromEnum(std.posix.E.AGAIN)) {
++                    if (failure.isFailed() or failure.isCancelled()) return error.JacclCancelled;
++                    iters += 1;
++                    if ((iters & 63) == 0 and side_channel.monotonicMs() >= deadline_ms) break;
++                    std.atomic.spinLoopHint();
++                    continue;
++                }
++                log.err("[jaccl-tcp] readAll.spin fail fd={d} errno={d} n={d} off={d}/{d}\n", .{ fd, err, n, off, data.len });
++                return error.JacclIoFailed;
++            }
++        }
++    }
++    while (off < data.len) {
++        if (failure.isFailed() or failure.isCancelled()) return error.JacclCancelled;
++        if (allow_idle_wait) {
++            var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
++            const pr = std.c.poll(&pfd, 1, 250);
++            if (pr == 0) continue;
++            if (pr < 0) {
++                const err = std.c._errno().*;
++                if (err == @intFromEnum(std.posix.E.INTR)) continue;
++                log.err("[jaccl-tcp] readAll.poll fail fd={d} errno={d} pr={d} off={d}/{d}\n", .{ fd, err, pr, off, data.len });
++                return error.JacclIoFailed;
++            }
++        }
++        const n = std.c.read(fd, data.ptr + off, data.len - off);
++        if (n > 0) {
++            off += @intCast(n);
++            continue;
++        }
++        if (n == 0) return error.JacclPeerClosed;
++        const err = std.c._errno().*;
++        if (err == @intFromEnum(std.posix.E.INTR)) continue;
++        log.err("[jaccl-tcp] readAll.read fail fd={d} errno={d} n={d} off={d}/{d}\n", .{ fd, err, n, off, data.len });
++        return error.JacclIoFailed;
++    }
++}
++
++fn recvPeersSimultaneous(
++    fds: *const [MAX_PEERS]c_int,
++    bufs: [MAX_PEERS][]u8,
++    my_rank: u32,
++    n_ranks: usize,
++    chunk: usize,
++    failure: *FailureState,
++    allow_idle_wait: bool,
++) !void {
++    if (n_ranks <= 2) {
++        for (0..n_ranks) |p| {
++            if (p == my_rank) continue;
++            try readAll(fds[p], bufs[p][0..chunk], failure, allow_idle_wait);
++        }
++        return;
++    }
++    var offs: [MAX_PEERS]usize = @splat(0);
++    var remaining: usize = n_ranks - 1;
++    if (!allow_idle_wait) {
++        const spin_us = readSpinUs();
++        if (spin_us > 0) {
++            const MSG_DONTWAIT: c_int = 0x80;
++            const deadline_ms: i64 = side_channel.monotonicMs() + @as(i64, @intCast(@max(@as(u64, 1), (spin_us + 999) / 1000)));
++            var iters: usize = 0;
++            while (remaining > 0) {
++                var progressed = false;
++                for (0..n_ranks) |p| {
++                    if (p == my_rank or offs[p] >= chunk) continue;
++                    const n = std.c.recv(fds[p], bufs[p].ptr + offs[p], chunk - offs[p], MSG_DONTWAIT);
++                    if (n > 0) {
++                        offs[p] += @intCast(n);
++                        if (offs[p] >= chunk) remaining -= 1;
++                        progressed = true;
++                    } else if (n == 0) {
++                        return error.JacclPeerClosed;
++                    } else {
++                        const err = std.c._errno().*;
++                        if (err != @intFromEnum(std.posix.E.AGAIN) and err != @intFromEnum(std.posix.E.INTR)) {
++                            log.err("[jaccl-tcp] recvPeers fail p={d} fd={d} errno={d} n={d} off={d}/{d}\n", .{ p, fds[p], err, n, offs[p], chunk });
++                            return error.JacclIoFailed;
++                        }
++                    }
++                }
++                if (remaining == 0) return;
++                if (!progressed) {
++                    if (failure.isFailed() or failure.isCancelled()) return error.JacclCancelled;
++                    iters += 1;
++                    if ((iters & 63) == 0 and side_channel.monotonicMs() >= deadline_ms) break;
++                    std.atomic.spinLoopHint();
++                }
++            }
++        }
++    }
++    for (0..n_ranks) |p| {
++        if (p == my_rank or offs[p] >= chunk) continue;
++        try readAll(fds[p], bufs[p][offs[p]..chunk], failure, allow_idle_wait);
++    }
++}
++
++pub const TcpGroup = struct {
++    allocator: std.mem.Allocator,
++    rank: u32,
++    size: u32,
++    fds: [MAX_PEERS]c_int = @splat(-1),
++    rx_bufs: [MAX_PEERS][]u8 = @splat(&.{}),
++    failure: *FailureState,
++    owns_failure: bool = false,
++    allow_idle_wait: bool = false,
++
++    const AcceptCtx = struct {
++        my_rank: u32,
++        my_addr: PeerAddr,
++        expect_count: usize,
++        fds: *[MAX_PEERS]c_int,
++        err: ?anyerror = null,
++    };
++
++    fn acceptThread(ctx: *AcceptCtx) void {
++        const lfd = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
++        if (lfd < 0) {
++            ctx.err = error.JacclSocketFailed;
++            return;
++        }
++        defer _ = std.c.close(lfd);
++        const one: c_int = 1;
++        _ = std.c.setsockopt(lfd, std.posix.SOL.SOCKET, std.posix.SO.REUSEADDR, std.mem.asBytes(&one), @sizeOf(c_int));
++        var addr = makeSockAddr(ctx.my_addr);
++        if (std.c.bind(lfd, @ptrCast(&addr), @sizeOf(std.posix.sockaddr.in)) != 0) {
++            log.err("[jaccl-tcp] rank {d} bind {d}.{d}.{d}.{d}:{d} failed\n", .{
++                ctx.my_rank, ctx.my_addr.ip[0], ctx.my_addr.ip[1], ctx.my_addr.ip[2], ctx.my_addr.ip[3], ctx.my_addr.port,
++            });
++            ctx.err = error.JacclBindFailed;
++            return;
++        }
++        if (std.c.listen(lfd, 16) != 0) {
++            ctx.err = error.JacclListenFailed;
++            return;
++        }
++        var accepted: usize = 0;
++        var dummy_fail: FailureState = .{};
++        while (accepted < ctx.expect_count) {
++            var peer: std.posix.sockaddr.in = undefined;
++            var plen: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.in);
++            const cfd = std.c.accept(lfd, @ptrCast(&peer), &plen);
++            if (cfd < 0) {
++                if (std.c._errno().* == @intFromEnum(std.posix.E.INTR)) continue;
++                ctx.err = error.JacclAcceptFailed;
++                return;
++            }
++            tuneSocket(cfd);
++            var hello: HelloPkt = undefined;
++            readAll(cfd, std.mem.asBytes(&hello), &dummy_fail, false) catch {
++                _ = std.c.close(cfd);
++                ctx.err = error.JacclHandshakeFailed;
++                return;
++            };
++            if (hello.magic != HELLO_MAGIC or hello.rank >= ctx.my_rank) {
++                _ = std.c.close(cfd);
++                ctx.err = error.JacclHandshakeFailed;
++                return;
++            }
++            ctx.fds[hello.rank] = cfd;
++            accepted += 1;
++        }
++    }
++
++    pub fn init(allocator: std.mem.Allocator, rank: u32, world_size: u32, opts: FormOptions) !TcpGroup {
++        var addrs: [MAX_PEERS]PeerAddr = undefined;
++        const n_peers = try parsePeersEnv(&addrs);
++        if (world_size > 0 and n_peers != world_size) return error.JacclWorldSizeMismatch;
++        if (rank >= n_peers) return error.JacclInvalidRank;
++
++        const fail_ptr = if (opts.failure) |f| f else blk: {
++            const p = try allocator.create(FailureState);
++            p.* = .{};
++            break :blk p;
++        };
++        const owns_fail = (opts.failure == null);
++        errdefer if (owns_fail) allocator.destroy(fail_ptr);
++
++        var self = TcpGroup{
++            .allocator = allocator,
++            .rank = rank,
++            .size = @intCast(n_peers),
++            .failure = fail_ptr,
++            .owns_failure = owns_fail,
++        };
++        errdefer self.closeSockets();
++
++        // Ranks < `rank` connect to us; we connect to ranks > `rank`.
++        var actx = AcceptCtx{
++            .my_rank = rank,
++            .my_addr = addrs[rank],
++            .expect_count = rank,
++            .fds = &self.fds,
++        };
++        var ath: ?std.Thread = null;
++        if (rank > 0) {
++            ath = try std.Thread.spawn(.{ .stack_size = 256 * 1024 }, acceptThread, .{&actx});
++        }
++
++        // Dial every peer with peer_rank > rank (so Mac 3 dials Mac 2 & Mac 1; Mac 2 dials Mac 1; Mac 1 never dials!)
++        for (@as(usize, rank) + 1..n_peers) |p| {
++            var paddr = makeSockAddr(addrs[p]);
++            var connected_fd: c_int = -1;
++            const deadline_ms = opts.deadline_at_ms orelse (side_channel.monotonicMs() + (if (opts.deadline_ms > 0) opts.deadline_ms else 120_000));
++            while (side_channel.monotonicMs() < deadline_ms) {
++                if (fail_ptr.isCancelled()) return error.JacclCancelled;
++                const fd = std.c.socket(std.posix.AF.INET, std.posix.SOCK.STREAM, 0);
++                if (fd < 0) return error.JacclSocketFailed;
++                if (std.c.connect(fd, @ptrCast(&paddr), @sizeOf(std.posix.sockaddr.in)) == 0) {
++                    tuneSocket(fd);
++                    connected_fd = fd;
++                    break;
++                }
++                _ = std.c.close(fd);
++                side_channel.sleepMs(50);
++            }
++            if (connected_fd < 0) {
++                if (ath) |t| t.join();
++                return error.JacclCoordinatorTimeout;
++            }
++            const hello = HelloPkt{ .magic = HELLO_MAGIC, .rank = rank };
++            try writeAll(connected_fd, std.mem.asBytes(&hello));
++            self.fds[p] = connected_fd;
++        }
++
++        if (ath) |t| t.join();
++        if (actx.err) |e| return e;
++
++        // Allocate pre-sized 256 KiB chunk receive buffers per peer (zero alloc on hot path!)
++        for (0..n_peers) |p| {
++            if (p == rank) continue;
++            self.rx_bufs[p] = try allocator.alloc(u8, CHUNK_BYTES);
++        }
++
++        // Quick barrier via 4-byte allGather to confirm full mesh is synchronized
++        var ping_in: u32 = HELLO_MAGIC +% rank;
++        var ping_out: [MAX_PEERS]u32 = @splat(0);
++        try self.allGather(std.mem.asBytes(&ping_in).ptr, std.mem.sliceAsBytes(ping_out[0..n_peers]).ptr, 4);
++
++        log.info("[jaccl-tcp] direct TB5 TCP mesh READY: rank {d}/{d} ({d} peer sockets, TCP_NODELAY=1)\n", .{
++            rank, n_peers, n_peers - 1,
++        });
++        return self;
++    }
++
++    fn closeSockets(self: *TcpGroup) void {
++        for (&self.fds) |*fd| {
++            if (fd.* >= 0) {
++                _ = std.c.close(fd.*);
++                fd.* = -1;
++            }
++        }
++        for (&self.rx_bufs) |*b| {
++            if (b.len > 0) {
++                self.allocator.free(b.*);
++                b.* = &.{};
++            }
++        }
++    }
++
++    pub fn deinit(self: *TcpGroup) void {
++        self.closeSockets();
++        if (self.owns_failure) self.allocator.destroy(self.failure);
++        self.* = undefined;
++    }
++
++    pub fn allSumWithSignal(
++        self: *TcpGroup,
++        comptime dt: DType,
++        in_ptr: [*]const u8,
++        out_ptr: [*]u8,
++        count: usize,
++        ready: ?*ReadySignal,
++    ) !void {
++        const total_bytes = count * dt.elemBytes();
++        if (total_bytes == 0) {
++            if (ready) |sig| sig.fire();
++            return;
++        }
++
++        const n_ranks: usize = self.size;
++        var off: usize = 0;
++        while (off < total_bytes) {
++            const chunk = @min(CHUNK_BYTES, total_bytes - off);
++            const src_chunk = in_ptr[off..][0..chunk];
++            const dst_chunk = out_ptr[off..][0..chunk];
++
++            // 1. Blast our local chunk to ALL peers concurrently BEFORE blocking on any read
++            for (0..n_ranks) |p| {
++                if (p == self.rank) continue;
++                try writeAll(self.fds[p], src_chunk);
++            }
++
++            // 2. Copy local contribution into out_ptr (if out-of-place)
++            if (in_ptr != out_ptr) {
++                @memcpy(dst_chunk, src_chunk);
++            }
++
++            // 3. Receive ALL peers simultaneously (zero head-of-line blocking, zero kernel sleep!) then NEON-reduce in canonical rank order!
++            try recvPeersSimultaneous(&self.fds, self.rx_bufs, self.rank, n_ranks, chunk, self.failure, self.allow_idle_wait);
++            for (0..n_ranks) |p| {
++                if (p == self.rank) continue;
++                reduce.reduceAddSlice(dt, self.rx_bufs[p][0..chunk], dst_chunk);
++            }
++            off += chunk;
++        }
++
++        // Release Metal coherent(system) GPU hardware fence immediately!
++        if (ready) |sig| sig.fire();
++    }
++
++    pub fn allGatherWithSignal(
++        self: *TcpGroup,
++        in_ptr: [*]const u8,
++        out_ptr: [*]u8,
++        elem_bytes: usize,
++        ready: ?*ReadySignal,
++    ) !void {
++        if (elem_bytes == 0) {
++            if (ready) |sig| sig.fire();
++            return;
++        }
++        const n_ranks: usize = self.size;
++        const my_dst = out_ptr[@as(usize, self.rank) * elem_bytes ..][0..elem_bytes];
++        if (in_ptr != my_dst.ptr) {
++            @memcpy(my_dst, in_ptr[0..elem_bytes]);
++        }
++
++        var off: usize = 0;
++        while (off < elem_bytes) {
++            const chunk = @min(CHUNK_BYTES, elem_bytes - off);
++            for (0..n_ranks) |p| {
++                if (p == self.rank) continue;
++                try writeAll(self.fds[p], in_ptr[off..][0..chunk]);
++            }
++            for (0..n_ranks) |p| {
++                if (p == self.rank) continue;
++                const dst_slice = out_ptr[p * elem_bytes + off ..][0..chunk];
++                try readAll(self.fds[p], dst_slice, self.failure, self.allow_idle_wait);
++            }
++            off += chunk;
++        }
++        if (ready) |sig| sig.fire();
++    }
++
++    pub fn allGather(self: *TcpGroup, in_ptr: [*]const u8, out_ptr: [*]u8, elem_bytes: usize) !void {
++        return self.allGatherWithSignal(in_ptr, out_ptr, elem_bytes, null);
++    }
++
++    pub fn allGatherVar(self: *TcpGroup, local: []const u8, data: []u8, offsets: []const usize, lens: []const usize) !void {
++        const n_ranks: usize = self.size;
++        if (local.len > 0) {
++            @memcpy(data[offsets[self.rank]..][0..local.len], local);
++        }
++        var max_len: usize = 0;
++        for (0..n_ranks) |p| max_len = @max(max_len, lens[p]);
++
++        var off: usize = 0;
++        while (off < max_len) {
++            const step = @min(CHUNK_BYTES, max_len - off);
++            for (0..n_ranks) |p| {
++                if (p == self.rank) continue;
++                if (off < local.len) {
++                    const send_n = @min(step, local.len - off);
++                    try writeAll(self.fds[p], local[off..][0..send_n]);
++                }
++            }
++            for (0..n_ranks) |p| {
++                if (p == self.rank) continue;
++                if (off < lens[p]) {
++                    const recv_n = @min(step, lens[p] - off);
++                    try readAll(self.fds[p], data[offsets[p] + off ..][0..recv_n], self.failure, self.allow_idle_wait);
++                }
++            }
++            off += step;
++        }
++    }
++};
+diff --git a/src/tp/slice_plan.zig b/src/tp/slice_plan.zig
+index 7e89acb..93970de 100644
+--- a/src/tp/slice_plan.zig
++++ b/src/tp/slice_plan.zig
+@@ -226,12 +226,20 @@ pub const SlicePlan = struct {
+         return plan;
+     }
+ 
++    pub fn replicateAttn() bool {
++        if (envStr("SUSHI_TP_REPLICATE_ATTN")) |v| {
++            return !(std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false"));
++        }
++        return false;
++    }
++
+     pub fn attnRange(self: SlicePlan) !GrainRange {
+-        return grainRange(self.attn_grains, self.rank, self.size);
++        if (replicateAttn()) return .{ .lo = 0, .hi = self.attn_grains };
++        return weightedGrainRange("SUSHI_TP_ATTN_SPLITS", self.attn_grains, self.rank, self.size);
+     }
+ 
+     pub fn moeRange(self: SlicePlan) !GrainRange {
+-        return grainRange(self.moe_grains, self.rank, self.size);
++        return weightedGrainRange("SUSHI_TP_MOE_SPLITS", self.moe_grains, self.rank, self.size);
+     }
+ 
+     pub fn headRange(self: SlicePlan) !GrainRange {
+@@ -246,16 +254,47 @@ pub const SlicePlan = struct {
+     pub fn sliceFor(self: SlicePlan, name: []const u8) !?Slice {
+         if (self.replicate_drafter_rank0 and self.rank == 0 and std.mem.startsWith(u8, name, "mtp.")) return null;
+         const rule = (try ruleFor(name)) orelse return null;
++        if (rule.family == .attn and replicateAttn()) return null;
+         const grains = switch (rule.family) {
+             .attn => self.attn_grains,
+             .moe => self.moe_grains,
+             .head => if (self.head_grains == 0) return null else self.head_grains,
+         };
+-        const gr = try grainRange(grains, self.rank, self.size);
++        const gr = switch (rule.family) {
++            .attn => try self.attnRange(),
++            .moe => try self.moeRange(),
++            .head => try self.headRange(),
++        };
+         return .{ .axis = rule.axis, .lo = gr.lo, .hi = gr.hi, .grains = grains };
+     }
+ };
+ 
++/// Optional asymmetric grain splits via env (e.g. `SUSHI_TP_MOE_SPLITS=12,6` or `9,5,4`),
++/// matching heterogeneous Apple Silicon GPU bandwidth ratios (M5 Max : M5 Pro : M4 Pro).
++/// Falls back to uniform `grainRange` when unset.
++pub fn weightedGrainRange(env_name: [*:0]const u8, grains: u32, r: u32, sz: u32) !GrainRange {
++    if (sz == 0 or r >= sz) return error.SushiTpGeometry;
++    const raw = envStr(env_name) orelse return grainRange(grains, r, sz);
++    var vals: [max_peers]u32 = @splat(0);
++    var n: usize = 0;
++    var sum: u32 = 0;
++    var it = std.mem.splitScalar(u8, raw, ',');
++    while (it.next()) |tok| {
++        const trimmed = std.mem.trim(u8, tok, " \t\r\n");
++        if (trimmed.len == 0) continue;
++        if (n >= max_peers) return error.SushiTpGeometry;
++        const v = std.fmt.parseInt(u32, trimmed, 10) catch return error.SushiTpGeometry;
++        if (v == 0) return error.SushiTpTooFewGrains;
++        vals[n] = v;
++        sum += v;
++        n += 1;
++    }
++    if (n != sz or sum != grains) return error.SushiTpGeometry;
++    var lo: u32 = 0;
++    for (0..r) |i| lo += vals[i];
++    return .{ .lo = lo, .hi = lo + vals[r] };
++}
++
+ /// `base, extra = divmod(grains, size)`, first `extra` ranks get `base + 1`, the rest `base`.
+ pub fn grainRange(grains: u32, r: u32, sz: u32) !GrainRange {
+     if (sz == 0 or r >= sz) return error.SushiTpGeometry;

@@ -166,6 +166,33 @@ Hardware: `2× M5 Pro 64 GB + 1× M4 Pro 48 GB` (`7:7:4` asymmetric TP over 80 G
 
 ---
 
+## Combo Engine `v1.11.1` Upgrade (Bit-Exact Engram RDMA + Jaynes Ch. 2/6 + Multi-Model Speedups)
+
+Ready-to-build fork: **[`lindendoss/sushi-combo`](https://github.com/lindendoss/sushi-combo)** (or apply [`patches/sushi-v1.11.1-combo.patch`](patches/sushi-v1.11.1-combo.patch) and [`patches/dankattn-jaynes-m5pro.patch`](patches/dankattn-jaynes-m5pro.patch)).
+
+### Key Engine Upgrades (Strictly 100% Lossless)
+1. **Single-Packet Stack-Buffered RDMA Engram Decode Broadcast (`dsv41_model.zig`, `dsv41_forward.zig`):** Fixed a subtle asymmetric TP3 bug where non-owner ranks (`e.table.fd < 0`) previously injected zeroed Engram vectors during single-row decode/verify while the Engram owner rank injected real 203 GB Engram embeddings. Broadcasting concatenated `raw.w || raw.s` in one RDMA packet to all ranks (+ keeping owner-rank `warmDraftEngram` active during DSpark) completely eliminated lexical/drug-name stutters (`0/25` stutters) while preserving full speed.
+2. **WarpGrid CED Decoder-Skip + Asymmetric TP3 (`7:7:4` MoE, `3:3:2` Attn):** Built directly on Sushi `v1.11.1` (`extendState` skips decoder layers 20–39 on prefill chunks before the final window) with heterogeneous NAX warmup guards (`M5 Pro` NAX ON + `M4 Pro` NAX OFF) and `10.8K`-token cold prefill at **`798.0 tok/s`**.
+3. **E.T. Jaynes Ch. 2 & Ch. 6 Forgetting Beta-Binomial Speculative Controller (`gamma = 0.88`, `Beta(2.8, 1.2)`):** Deployed across all 3 models — DeepSeek-V4.1 DSpark (`SoloPolicy`), Mistral-5 Cooler DFlash2 (`mistral5_dflash.zig`), and Qwen4-35B DankAttn (`Df2Sched`).
+4. **Mistral-5 Cooler DFlash2 (`A4g64` + 2×2-Tap Precompiled `DynConv`):** Composes exact 4-tap BF16 `DynConv` from two precompiled `sushi_dflash_two_tap_bf16[_add]` dispatches + offline `A4g64` drafter ([`scripts/pack_dflash2_a4g64.py`](scripts/pack_dflash2_a4g64.py), pre-packed on HF at [`lindend/NemoChonk-Nano-95B-A7B-DFlash2-A4g64`](https://huggingface.co/lindend/NemoChonk-Nano-95B-A7B-DFlash2-A4g64)), lifting `NemoChonk-Nano-95B-A7B-Uncensored` **`+27.1%`** (`55.0 → 69.9 tok/s` lossless on M5 Pro).
+5. **Qwen4-35B-A3B M5 Pro DankAttn Tuning ([`configs/qwen4_m5pro_dankattn_env.sh`](configs/qwen4_m5pro_dankattn_env.sh)):** Jaynes exact rate ratio (`DANKATTN_DF2_ROW_COST=0`) + `DANKATTN_DF2_CHAIN_TH=0.35` + `DANKATTN_STEP_OVERLAP=2` + `DANKATTN_MMP_KC=8` + `DANKATTN_SPIN=1` + `DANKATTN_CONC=1` delivered **`+11.4%`** cumulative speedup over stock W6 (`118.3 tok/s` 3-prompt agg, `105.3 tok/s` clinical prose, `125.0 tok/s` Python code) with **`4/4` SHA-256 bit-exact** outputs.
+
+### 25-Probe Head-to-Head Verification: `MAX-STEM 288` (`4.0 bpw`) vs. Unpruned `384` (`2.7 bpw`)
+Tested on `sushi-v1.11.1-combo` (with bit-exact Engram RDMA broadcast on all 3 Macs, `temp=0.0`, [`configs/run_tp3_maxstem288_template.sh`](configs/run_tp3_maxstem288_template.sh)):
+
+| Benchmark / Probe Suite | Unpruned `384` (`2.7 bpw`, SSD-streamed + `TP_PREFETCH=1`) | **`MAX-STEM 288` (`4.0 bpw` crown, 100% RAM-resident)** |
+|---|---|---|
+| **Per-layer precision layout** | `384` uniform `~2.7 bpw` | **`98` @ `4.0 bpw`** (Coding+STEM+Med+English backbone) · `3–5` @ `3.0` · `185–190` @ `1.5–2.0` · `96` pruned |
+| **Python code (`code_lru`)** | `33.5 tok/s` | **`105.7 tok/s`** (`3.2×` faster, `87.6%` DSpark acc) |
+| **10.8K-token cold prefill** | `557.6 tok/s` (`19.4s`) | **`798.0 tok/s`** (`13.6s`, `101.5 tok/s` decode) |
+| **Clinical summary (`clin_glauc`)** | `27.2–29.2 tok/s` | **`82.7 tok/s`** (`3.0×` faster) |
+| **3-prompt decode aggregate** | `25.4 tok/s` | **`77.3 tok/s`** (`3.0×` faster, `64s` cold boot) |
+| **English fluency & spelling (`7/7`)** | `7/7` clean, `0` stutters | **`7/7` clean, `0` stutters** (natural 180-word essays, idioms, grammar, 5/5 spelling traps) |
+| **General knowledge (`8` probes)** | `8/8` clean | **`7.5/8` clean** (Middlemarch/Márquez/Bulgakov, Westphalia, economics, Bach/Mozart/Wagner, US law, Guernica/1937, Berlin Wall, Kubrick, Blue+White Nile; minor 1-yr trivia drift on Kazakhstan capital move) |
+| **Clinical / drug-name traps (`6` probes)** | `6/6` clean | **`5.5/6` clean** (Plaquenil `≤5 mg/kg` real weight, colchicine + CYP3A4/P-gp, MUTT I natamycin `5%`, Relenza/Xofluza/Tamiflu, GCA, EVS `1 mg / 2.25 mg`, CXL `400 µm`, Protocol T `≤20/50`) |
+
+---
+
 ## Included 47-Specialty Canonical Atlas (`1.28 MB`)
 
 | Category | Specialties |
