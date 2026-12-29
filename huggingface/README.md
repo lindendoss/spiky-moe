@@ -64,5 +64,10 @@ Even if you keep **100% unmodified official FP8 (`510 GB`)** weights, drop one o
 cp presets/all_medicine_stem/expert_usage.json /path/to/DeepSeek-V4.1-Flash/expert_usage.json
 ```
 
+## Updates & Upstream Ecosystem (Dec 29, 2026)
+- **Active Combo Engine (`sushi-v1.11.2-combo`):** [`lindendoss/sushi-combo`](https://github.com/lindendoss/sushi-combo) now includes GLP GGUF v3 per-layer ablation, `SUSHI_EXPERT_EVICTION=corouted-next`, and zero-copy vision mmap (`SUSHI_VISION_MMAP=1`).
+- **OBD-v2 Pipeline:** [`scripts/build_obd_v2_tp3.py`](https://github.com/lindendoss/spiky-moe/blob/main/scripts/build_obd_v2_tp3.py) bakes OpenUncensored 6-bit trunks onto `beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw` **v2** (`-13%` 8-cat KLD, `-29%` STEM KLD), applies OBD-288 pruning, and preslices `7:7:4` TP3 ranks.
+- **Upstream `B=8` DSpark & Sushi `2.0`:** `@STRML`'s `B=8` DSpark drop-in (`18a9075f`, Dec 25, 4 files / `478.7 MB`, `+4.4%` wall-clock speed, `0` KLD delta) is live on `beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw`. Upstream `beamivalice/sushi v2.0.0-preview2`/`preview3` is Cooler-only (dropping legacy MLX), so `sushi-v1.11.2-combo` remains the active branch for MLX/JACCL asymmetric TP3 RDMA.
+
 ## License
 MIT License — free for academic, clinical, and commercial research.

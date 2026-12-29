@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "spiky-moe"
-version = "0.1.0"
+version = "0.2.0"
 description = "One-command domain-targeted mixed-precision MoE quantizer — make 552B+ models spiky on your exact specialty and related fields."
 readme = "README.md"
 license = {text = "MIT"}
@@ -12,6 +12,12 @@ requires-python = ">=3.10"
 dependencies = [
     "numpy>=1.24",
 ]
+
+[project.optional-dependencies]
+fetch = ["httpx>=0.27"]
+pdf = ["pypdf>=5.0"]
+hub = ["huggingface-hub>=0.30", "safetensors>=0.4"]
+all = ["httpx>=0.27", "pypdf>=5.0", "huggingface-hub>=0.30", "safetensors>=0.4"]
 
 [project.scripts]
 spiky-moe = "spiky_moe.cli:main"
