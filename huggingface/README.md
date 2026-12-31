@@ -38,7 +38,7 @@ This Hugging Face repository ships:
    - **13 Core Sciences, Math & Engineering Fields** (molecular biology, pharmacology, immunology, neuroscience, organic chemistry, physical chemistry, physics, pure math, applied math, electrical engineering, mechanical engineering, bioengineering, CS/systems/ML)
    - **9 Law, Regulatory, Finance & Business Domains** (patent law, corporate law, FDA regulatory, drug development, biotech finance, quant finance, finance, business strategy, general English backbone)
    - **Cryptographically Portable:** Every expert ID is keyed by the SHA-256 fingerprint (`canonical_router_sha256_16`) of its exact BF16 `layers.L.ffn.gate.weight` row, making this Atlas 100% portable across any DeepSeek-V4.1 checkpoint, repack, or inference engine (**Sushi**, **STBLarge `04-usage-split`**, **MLX**, **llama.cpp**).
-2. **`presets/*/expert_usage.json`** — 6 ready-to-drop domain-ranked `expert_usage.json` profiles (for instant RAM pinning in Sushi SSD-streaming or STBLarge pure-FP8 `04-usage-split` with **zero re-encoding**!).
+2. **`presets/*/expert_usage.json`** — 7 ready-to-drop domain-ranked `expert_usage.json` profiles: 6 DeepSeek-V4.1 (`40L × 384E`) domain profiles plus **`presets/qwen4_35b_medicine_stem/expert_usage.json`** (`40L × 256E`, live-measured on `Qwen4-35B-A3B-Sushi-STQ-4bpw`: top `32/256` = **`60.3%`** of activations, bottom `32/256` = **`0.07%`**, bottom `64/256` = **`0.72%`**).
 
 ## Verified Live Hardware Results (`MAX-STEM 288` on 3 Mismatched Macs: `64 + 64 + 48 = 176 GB`)
 - **Architecture:** `288/384` routed experts kept (`0/50` top-50 general backbone experts pruned — zero Markdown/table formatting regressions), **`3,920` full bare-model `4.00 bpw` STEM+Medicine experts (`98/layer`)**, `128.9 GB` total (**100% RAM-resident, `0.0 MB/s` SSD reads**) over `7:7:4` 80 Gbps TB5 RDMA.
@@ -64,10 +64,10 @@ Even if you keep **100% unmodified official FP8 (`510 GB`)** weights, drop one o
 cp presets/all_medicine_stem/expert_usage.json /path/to/DeepSeek-V4.1-Flash/expert_usage.json
 ```
 
-## Updates & Upstream Ecosystem (Dec 29, 2026)
-- **Active Combo Engine (`sushi-v1.11.2-combo`):** [`lindendoss/sushi-combo`](https://github.com/lindendoss/sushi-combo) now includes GLP GGUF v3 per-layer ablation, `SUSHI_EXPERT_EVICTION=corouted-next`, and zero-copy vision mmap (`SUSHI_VISION_MMAP=1`).
-- **OBD-v2 Pipeline:** [`scripts/build_obd_v2_tp3.py`](https://github.com/lindendoss/spiky-moe/blob/main/scripts/build_obd_v2_tp3.py) bakes OpenUncensored 6-bit trunks onto `beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw` **v2** (`-13%` 8-cat KLD, `-29%` STEM KLD), applies OBD-288 pruning, and preslices `7:7:4` TP3 ranks.
-- **Upstream `B=8` DSpark & Sushi `2.0`:** `@STRML`'s `B=8` DSpark drop-in (`18a9075f`, Dec 25, 4 files / `478.7 MB`, `+4.4%` wall-clock speed, `0` KLD delta) is live on `beamster/DeepSeek-V4.1-Flash-1214-Sushi-STQ-2.7bpw`. Upstream `beamivalice/sushi v2.0.0-preview2`/`preview3` is Cooler-only (dropping legacy MLX), so `sushi-v1.11.2-combo` remains the active branch for MLX/JACCL asymmetric TP3 RDMA.
+## Updates & Upstream Ecosystem (Dec 30, 2026)
+- **Active Combo Engine (`sushi-v2.0.0-combo`, Zero-MLX Pure Cooler):** [`lindendoss/sushi-combo`](https://github.com/lindendoss/sushi-combo) (`v2.0.0-combo` branch/tag) brings full asymmetric TP-3 RDMA (`7:7:4` / `5:2:1`), `ibv_shim_bf16_sum3`, single-packet RDMA Engram owner broadcast, pre-sliced Spiky-MoE experts, heterogeneous M5 Pro/M4 Pro warmup lockstep, the `B=8` DSpark `finish_verify` `GemmScope` fix, and the universal zero-overhead `SUSHI_EXPERT_USAGE_OUT` live router profiler onto upstream `beamivalice/sushi v2.0.0` (`0.00 GB` MLX).
+- **`B=8` DSpark Live on DeepSeek-V4.1:** `@STRML`'s retrained `B=8` DSpark (`model-mtp-trunk-0/1/2.safetensors` + `dspark_block_size: 8`) is live on our 3-Mac TP-3 cluster (**`5.84` accepted tokens/round, `86.7%` per-draft acceptance, `rows=9` + `16` copy bursts**) and uploaded to [`lindend/DeepSeek-V4.1-Flash-1214-Uncensored-Spiky-MAX-STEM-288`](https://huggingface.co/lindend/DeepSeek-V4.1-Flash-1214-Uncensored-Spiky-MAX-STEM-288).
+- **Qwen4-35B-A3B STQ-4bpw + Spiky-MoE:** Added [`presets/qwen4_35b_medicine_stem/expert_usage.json`](presets/qwen4_35b_medicine_stem/expert_usage.json) (`40L × 256E`, `684,800` routed hits: bottom `32/256` = `0.07%`, bottom `64/256` = `0.72%`) and [`configs/run_qwen4_spiky_v2_template.sh`](https://github.com/lindendoss/spiky-moe/blob/main/configs/run_qwen4_spiky_v2_template.sh) for Cooler-native Qwen4 serving with `--drop-expert`, `--mtp --mtp-head-kv-quant`, and optional `--loop` v2.2 recurrence.
 
 ## License
 MIT License — free for academic, clinical, and commercial research.

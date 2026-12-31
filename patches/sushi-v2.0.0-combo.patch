@@ -1,0 +1,1214 @@
+diff --git a/src/dsv41/dsv41_drafter.zig b/src/dsv41/dsv41_drafter.zig
+index 5bdb96f..f4220e0 100644
+--- a/src/dsv41/dsv41_drafter.zig
++++ b/src/dsv41/dsv41_drafter.zig
+@@ -54,7 +54,7 @@ pub fn soloCostPriorsForWorld(tp_world: tp.TpWorld) drafter_rows.CostPriors {
+     return switch (tp_world) {
+         .tp1 => .{ .plain_ms = 14.5, .step_ms = 2.5, .draft_ms = 3.0 },
+         .tp2 => .{ .plain_ms = 11.7, .step_ms = 1.2, .draft_ms = 1.55 },
+-        .tp4, .tp8 => .{ .plain_ms = 11.5, .step_ms = 0.65, .draft_ms = 1.4 },
++        .tp3, .tp4, .tp8 => .{ .plain_ms = 11.5, .step_ms = 0.65, .draft_ms = 1.4 },
+     };
+ }
+ 
+diff --git a/src/dsv41/dsv41_forward.zig b/src/dsv41/dsv41_forward.zig
+index 5a7b684..0e3528e 100644
+--- a/src/dsv41/dsv41_forward.zig
++++ b/src/dsv41/dsv41_forward.zig
+@@ -397,6 +397,25 @@ fn joinedEngram(sc: *Scope, m: *Model, ps: []const Pass, rows: *JoinedRows, li:
+         defer w_mod.readDone(.engram, rt);
+         const raw_eng = if (plan_api.current().mode == .dry)
+             try e.table.dequantDryAs(sc.a, total_tokens * cols, m.act, m.s)
++        else if (tp.on() and tp.engramOwnerRank() != null) blk_bcast: {
++            const owner = tp.engramOwnerRank().?;
++            const n_rows = total_tokens * cols;
++            if (tp.shared().rank == owner) {
++                const ids = try sc.a.alloc(u32, n_rows);
++                defer sc.a.free(ids);
++                const n_layers = m.hash.?.n_layers;
++                var dst: usize = 0;
++                for (ps) |p| {
++                    for (0..p.ids.len) |t| {
++                        @memcpy(ids[dst * cols ..][0..cols], p.rows[(t * n_layers + ei) * cols ..][0..cols]);
++                        dst += 1;
++                    }
++                }
++                break :blk_bcast try dsv41_model.loadOwnerEngramBroadcast(sc.a, &e.table, ids, n_rows, m.act, m.s);
++            }
++            break :blk_bcast try dsv41_model.loadOwnerEngramBroadcast(sc.a, &e.table, null, n_rows, m.act, m.s);
++        } else if (e.table.fd < 0)
++            try e.table.dequantDryAs(sc.a, total_tokens * cols, m.act, m.s)
+         else if (rows.engram_pf) |pf| blk: {
+             // Hand off the open GPU pass only when `pf.take` would actually block on Engram SSD reads, so already-ready
+             // prefetches (including full-resident models with warm/finished Engram prefetches) never split a GPU CB.
+diff --git a/src/dsv41/dsv41_model.zig b/src/dsv41/dsv41_model.zig
+index e3c9535..afc2535 100644
+--- a/src/dsv41/dsv41_model.zig
++++ b/src/dsv41/dsv41_model.zig
+@@ -252,7 +252,7 @@ pub fn init(gpa: std.mem.Allocator, cfg: Config, weights: *model_weights.Weights
+     // Overlap Engram RAM-resident e8m0 scale `pread`s on a background thread while the main thread
+     // builds all layers, expert banks, and DSpark; joined cleanly in `initEngramWithPreload` or
+     // cancelled/cleaned up on any error teardown.
+-    const engram_preload: ?*w_mod.EngramPreload = if (c.engram.n > 0)
++    const engram_preload: ?*w_mod.EngramPreload = if (c.engram.n > 0 and !tp.skipLocalEngramFiles())
+         try w_mod.EngramPreload.start(gpa, c.engram, dir_path, lc.engramPolicy())
+     else
+         null;
+@@ -454,7 +454,7 @@ pub fn blockWith(sc: *Scope, m: *const Model, st: *State, li: usize, x: A, in_ex
+             try mla.attentionRows(&asc, actx, li, h, segs, ride)
+         else
+             try mla.attention(&asc, actx, st, li, h, p0, sh, span, ride);
+-        const o_sum = try tp.sum(&asc, o);
++        const o_sum = if (tp.replicateAttn()) o else try tp.sum(&asc, o);
+         if (rode) |r| pa.mix.sp = .{ .pre = try sc.keep(asc.out(r.pre)), .post = try sc.keep(asc.out(r.post)), .comb = try sc.keep(asc.out(r.comb)) };
+         break :blk try sc.keep(asc.out(if (project) try projection.write(&asc, o_sum, active) else o_sum));
+     };
+@@ -2541,6 +2541,61 @@ fn matchesCarriedEngram(pf: *const engram.Prefetch, p0: usize, want_rows: []cons
+     return pf.spanLen() >= read_tokens and pf.matches(p0, want_rows);
+ }
+ 
++pub fn loadOwnerEngramBroadcast(
++    gpa: std.mem.Allocator,
++    table: *const engram.Table,
++    mine_opt: ?[]const u32,
++    n_rows: usize,
++    act: mlx.mlx_dtype,
++    s: mlx.mlx_stream,
++) !A {
++    try mlx.engine.submit();
++    const owner = tp.engramOwnerRank().?;
++    const w_bytes = n_rows * @as(usize, table.w_row);
++    const s_bytes = n_rows * @as(usize, table.sdim);
++    const w_pad = (w_bytes + 3) & ~@as(usize, 3);
++    const total_bytes = w_pad + s_bytes;
++    var stack_pkt: [131072]u8 align(4) = undefined;
++    var heap_u32: ?[]u32 = null;
++    defer if (heap_u32) |h| gpa.free(h);
++    const pkt: []align(4) u8 = if (total_bytes <= stack_pkt.len)
++        stack_pkt[0..total_bytes]
++    else blk_alloc: {
++        const h = try gpa.alloc(u32, (total_bytes + 3) / 4);
++        heap_u32 = h;
++        break :blk_alloc std.mem.sliceAsBytes(h)[0..total_bytes];
++    };
++    const w_al: []align(4) u8 = pkt[0..w_bytes];
++    const s_al: []align(4) u8 = @alignCast(pkt[w_pad..][0..s_bytes]);
++    if (tp.shared().rank == owner) {
++        const mine = mine_opt.?;
++        const raw = (try table.tryReadCached(gpa, mine)) orelse try table.read(gpa, mine);
++        defer raw.deinit(gpa);
++        @memcpy(w_al, raw.w);
++        @memcpy(s_al, raw.s);
++        try tp.broadcastBytes(pkt, owner);
++        return try table.dequantAs(raw, n_rows, act, s);
++    } else {
++        try tp.broadcastBytes(pkt, owner);
++        return try table.dequantAs(.{ .w = w_al, .s = s_al }, n_rows, act, s);
++    }
++}
++
++fn loadPassEngramBroadcast(m: *Model, p: *Pass, ei: usize, L: usize, nc: usize) !A {
++    const gpa = m.gpa;
++    const hs = &m.hash.?;
++    const e = &m.engrams[ei];
++    const owner = tp.engramOwnerRank().?;
++    const n_rows = L * nc;
++    if (tp.shared().rank == owner) {
++        const mine = try gpa.alloc(u32, n_rows);
++        defer gpa.free(mine);
++        for (0..L) |t| @memcpy(mine[t * nc ..][0..nc], p.rows[(t * hs.n_layers + ei) * nc ..][0..nc]);
++        return loadOwnerEngramBroadcast(gpa, &e.table, mine, n_rows, m.act, m.s);
++    }
++    return loadOwnerEngramBroadcast(gpa, &e.table, null, n_rows, m.act, m.s);
++}
++
+ fn loadMicrobatchEngram(m: *Model, p: *Pass, ei: usize) !A {
+     const gpa = m.gpa;
+     const L = p.ids.len;
+@@ -2559,6 +2614,10 @@ fn loadMicrobatchEngram(m: *Model, p: *Pass, ei: usize) !A {
+         defer w_mod.readDone(.engram, rt);
+         const raw_eng = if (plan_api.current().mode == .dry)
+             try e.table.dequantDryAs(gpa, engramRows(p, L, nc), m.act, m.s)
++        else if (tp.on() and tp.engramOwnerRank() != null)
++            try loadPassEngramBroadcast(m, p, ei, L, nc)
++        else if (e.table.fd < 0)
++            try e.table.dequantDryAs(gpa, engramRows(p, L, nc), m.act, m.s)
+         else if (p.engram_pf) |pf|
+             try takeEngram(m, p, pf, ei, engramRows(p, L, nc))
+         else blk: {
+@@ -2585,7 +2644,7 @@ const engramShard = types.engramShard;
+ /// Shared local Engram shard partitioning used by both `engramLocalSlices` and `prefetchExtendEarly`
+ /// so early prefetch and pass consumption always agree on local vs sharded prefetch grids.
+ fn engramLocalSlicesFor(m: *const Model, L: usize, span: usize, micro_eligible: bool, out: *[2][2]usize) ?[]const [2]usize {
+-    if (m.tap != null or m.loop != null or L <= NARROW_ROWS) return null;
++    if (m.tap != null or m.loop != null or L <= NARROW_ROWS or (tp.on() and tp.engramOwnerRank() != null)) return null;
+     const sp = engramShard() orelse return null;
+     if (sp.sim) return null;
+     const ctx = m.moeCtx();
+@@ -4108,6 +4167,10 @@ pub fn layerInput(m: *Model, p: *Pass, li: usize, sc: *Scope, ev: *std.ArrayList
+             defer w_mod.readDone(.engram, rt);
+             const raw_eng = if (plan_api.current().mode == .dry)
+                 try e.table.dequantDryAs(gpa, engramRows(p, L, nc), m.act, m.s)
++            else if (tp.on() and tp.engramOwnerRank() != null)
++                try loadPassEngramBroadcast(m, p, ei, L, nc)
++            else if (e.table.fd < 0)
++                try e.table.dequantDryAs(gpa, engramRows(p, L, nc), m.act, m.s)
+             else if (p.engram_pf) |pf|
+                 try takeEngram(m, p, pf, ei, engramRows(p, L, nc))
+             else blk: {
+@@ -4642,6 +4705,7 @@ pub fn prefetchEngram(m: *Model, p: *Pass) !void {
+     var adopted = false;
+     defer if (carried) |pf| if (!adopted) pf.finish();
+     const hs = &(m.hash orelse return);
++    if (tp.on() and tp.engramOwnerRank() != null) return;
+     if (m.engrams.len == 0 or (!m.decode_engram_ahead and p.ids.len <= NARROW_ROWS)) return;
+     const sharded_ex = if (slices != null) null else engram.tpShardExchange(p.ids.len);
+     const stride = hs.n_layers * hs.cols();
+@@ -4714,6 +4778,7 @@ pub fn prefetchEngram(m: *Model, p: *Pass) !void {
+ pub fn warmDraftEngram(m: *Model, st: *const State, t1: u32) void {
+     m.dropDraftEngramWarm();
+     if (plan_api.current().mode == .dry) return;
++    if (tp.on() and tp.skipLocalEngramFiles()) return;
+     const pool = m.engram_pool orelse return;
+     if (m.engrams.len == 0 or !m.decode_engram_ahead or m.tap != null or m.profile != null) return;
+     const hs = &(m.hash orelse return);
+@@ -4741,6 +4806,7 @@ pub fn warmDraftEngram(m: *Model, st: *const State, t1: u32) void {
+ /// 24 row ids of 2 tables a token. A failure leaves the next pass to read its own.
+ fn aheadEngram(m: *Model, p: *Pass) !void {
+     if (plan_api.current().mode == .dry) return;
++    if (tp.on() and tp.engramOwnerRank() != null) return;
+     if (p.ahead_started or p.ahead.len == 0) return;
+     p.ahead_started = true;
+     const hs = &(m.hash orelse return);
+diff --git a/src/dsv41/dsv41_plan.zig b/src/dsv41/dsv41_plan.zig
+index 809ed8c..f3227a9 100644
+--- a/src/dsv41/dsv41_plan.zig
++++ b/src/dsv41/dsv41_plan.zig
+@@ -705,7 +705,7 @@ fn recordOnePassWith(m: *Model, gpa: std.mem.Allocator, probe: Probe, reach: usi
+     {
+         try core.beginRecording(.{ .dry = .{ .driver = driver, .fill = fill } }, &rec);
+         defer core.endRecording() catch {};
+-        const scope: ?GemmScope = if (probe.phase == .wide or probe.phase == .joined or probe.phase == .draft or probe.phase == .draft_batch or probe.phase == .finish_verify_joined or (probe.phase == .forward and probe.rows > 1)) try GemmScope.begin() else null;
++        const scope: ?GemmScope = if (probe.phase == .wide or probe.phase == .joined or probe.phase == .draft or probe.phase == .draft_batch or probe.phase == .finish_verify or probe.phase == .finish_verify_joined or (probe.phase == .forward and probe.rows > 1)) try GemmScope.begin() else null;
+         defer if (scope) |sc| sc.end();
+ 
+         switch (probe.phase) {
+@@ -2691,10 +2691,14 @@ pub fn runFinishVerify(m: *Model, accepted: usize) !void {
+     if (kind == .narrow) try warmSingleAblation(m);
+     var guard = try plan_host.dispatch.enterArena(&p.host, kind, plan.region.wide_band_limit);
+     defer guard.deinit();
+-    dsv41_forward.finishVerify(m, accepted) catch |e| {
+-        noteWideRefusal(m, p, v.rows);
+-        return e;
+-    };
++    {
++        const scope = try GemmScope.begin();
++        defer scope.end();
++        dsv41_forward.finishVerify(m, accepted) catch |e| {
++            noteWideRefusal(m, p, v.rows);
++            return e;
++        };
++    }
+     try guard.finish();
+ }
+ 
+@@ -3108,7 +3112,7 @@ pub const DrySession = struct {
+                 const sess = st_in.s;
+                 const mdl = sess.m;
+                 const pr = st_in.probe;
+-                const scope: ?GemmScope = if (pr.phase == .wide or pr.phase == .joined or pr.phase == .draft or pr.phase == .draft_batch or pr.phase == .finish_verify_joined or (pr.phase == .forward and pr.rows > 1)) try GemmScope.begin() else null;
++                const scope: ?GemmScope = if (pr.phase == .wide or pr.phase == .joined or pr.phase == .draft or pr.phase == .draft_batch or pr.phase == .finish_verify or pr.phase == .finish_verify_joined or (pr.phase == .forward and pr.rows > 1)) try GemmScope.begin() else null;
+                 defer if (scope) |sc| sc.end();
+ 
+                 switch (pr.phase) {
+diff --git a/src/dsv41/dsv41_serving.zig b/src/dsv41/dsv41_serving.zig
+index 0856563..8ed708d 100644
+--- a/src/dsv41/dsv41_serving.zig
++++ b/src/dsv41/dsv41_serving.zig
+@@ -517,12 +517,14 @@ pub fn warmWide(self: *Trunk, m: *dsv41_model.Model, stq: ?*dsv41_stream.StqStre
+     var plan_list: std.ArrayList([2]usize) = .empty;
+     defer plan_list.deinit(m.gpa);
+     try plan_list.appendSlice(m.gpa, base_plans);
+-    const moe_cut = sushi_trellis.policy.moeI8CutoverWarmRowsFor(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), sushi_trellis.device.current().class);
++    const warm_dev_class = if (tp.on()) .c else sushi_trellis.device.current().class;
++    const moe_cut = sushi_trellis.policy.moeI8CutoverWarmRowsFor(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), warm_dev_class);
+     for (moe_cut) |cw| if (cw > 0) try plan_list.append(m.gpa, .{ cw, 0 });
+-    if (expert_trellis_kernels.gemmNaxOn()) {
+-        const moe_bm32 = dsv41_plan.moeI8Bm32WarmEdges(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), sushi_trellis.device.current().class);
++    const any_gemm_nax_wide = if (tp.on()) (try tp.minUsize(@intFromBool(!expert_trellis_kernels.gemmNaxOn()))) == 0 else expert_trellis_kernels.gemmNaxOn();
++    if (any_gemm_nax_wide) {
++        const moe_bm32 = dsv41_plan.moeI8Bm32WarmEdges(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), warm_dev_class);
+         const gate_cut: [2]usize = if (m.cfg.expert_dec != null)
+-            sushi_trellis.policy.routedInt8GateWarmRowsFor(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), sushi_trellis.device.current().class, m.cfg.expert_tile_order == .pair_major, expert_trellis_kernels.int8MoeOverride())
++            sushi_trellis.policy.routedInt8GateWarmRowsFor(eff_width, m.cfg.experts, @intCast(m.cfg.top_k), warm_dev_class, m.cfg.expert_tile_order == .pair_major, expert_trellis_kernels.int8MoeOverride())
+         else
+             .{ 0, 0 };
+         for ([_]usize{ moe_bm32[0], moe_bm32[1], gate_cut[0], gate_cut[1] }) |bw| {
+@@ -1310,6 +1312,7 @@ pub fn warmJoinedEngramEarly(
+     const pool = m.engram_pool orelse return null;
+     if (m.engrams.len == 0 or !m.decode_engram_ahead or m.tap != null or m.profile != null) return null;
+     if (reqs.len == 0 or reqs.len != token_slices.len) return null;
++    if (tp.on() and tp.engramOwnerRank() != null) return null;
+     const hs = &(m.hash orelse return null);
+     const e0 = &m.engrams[0];
+     const cache = e0.table.cache orelse return null;
+diff --git a/src/dsv41/dsv41_warm.zig b/src/dsv41/dsv41_warm.zig
+index 341bd27..fd8a5e7 100644
+--- a/src/dsv41/dsv41_warm.zig
++++ b/src/dsv41/dsv41_warm.zig
+@@ -36,6 +36,14 @@ const Request = dsv41_model.Request;
+ const Seg = dsv41_forward.Seg;
+ const Draft = dsv41_forward.Draft;
+ 
++fn tpAll(local: bool) !bool {
++    return if (tp.on()) (try tp.minUsize(@intFromBool(local))) != 0 else local;
++}
++
++fn tpAny(local: bool) !bool {
++    return if (tp.on()) (try tp.minUsize(@intFromBool(!local))) == 0 else local;
++}
++
+ /// Every decode width a request can take (1..16 rows, after a short prefill so compressed rows exist), with DSpark a
+ /// draft and a verify of every width from one row to the block, and the prefill paths, run once on a throwaway state: a row count is a
+ /// template arg of the row kernels, so each variant compiles here instead of inside a request. Leaves no state.
+@@ -329,7 +337,7 @@ fn warmOwnRows(m: *Model, t1: u32) !void {
+ }
+ 
+ fn warmOwnRowsPlain(m: *Model, t1: u32, dry: bool) !void {
+-    const most = m.servedJoinedRows();
++    const most = if (tp.on() and !dry) try tp.minUsize(m.servedJoinedRows()) else m.servedJoinedRows();
+     if (most == 0 or most > m.maxJoinedRows()) return error.Dsv41RowsWidth;
+     const req_cap = @min(most, store_mod.max_joined_slots);
+     const reqs = try m.gpa.alloc(Request, req_cap);
+@@ -351,9 +359,10 @@ fn warmOwnRowsPlain(m: *Model, t1: u32, dry: bool) !void {
+     var segs: [store_mod.max_joined_slots]Seg = undefined;
+     var seqs: [store_mod.max_joined_slots]u64 = undefined;
+     const ones: [store_mod.max_joined_slots]u64 = @splat(1);
++    const any_gemm_nax = if (dry) exl3.kernels.gemmNaxOn() else try tpAny(exl3.kernels.gemmNaxOn());
+     for (2..req_cap + 1) |n| {
+         for ([_]bool{ false, true }) |nax| {
+-            if (nax and (n <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) or !m.dspark_exact or !exl3.kernels.gemmNaxOn())) continue;
++            if (nax and (n <= @as(usize, @intCast(exl3.project_rows.PROJECT_ROWS_MAX)) or !m.dspark_exact or !any_gemm_nax)) continue;
+             for (segs[0..n], seqs[0..n], reqs[0..n]) |*sg, *seq, *r| {
+                 sg.* = .{ .request = r, .ids = &ids };
+                 seq.* = r.position() + 1;
+@@ -369,7 +378,7 @@ fn warmOwnRowsPlain(m: *Model, t1: u32, dry: bool) !void {
+ }
+ 
+ fn warmOwnRowsOffPlan(m: *Model, t1: u32, dry: bool) !void {
+-    const most = m.servedJoinedRows();
++    const most = if (tp.on() and !dry) try tp.minUsize(m.servedJoinedRows()) else m.servedJoinedRows();
+     if (m.dspark == null or most < 2) return;
+     const req_cap = @min(most, store_mod.max_joined_slots);
+     const reqs = try m.gpa.alloc(Request, req_cap);
+@@ -562,7 +571,7 @@ fn warmOwnFills(m: *Model, t1: u32) !void {
+     if (limit <= 1) return;
+     const was = dsv41_model.ownBegin(m);
+     defer dsv41_model.ownEnd(m, was);
+-    if (mla.dsparkNaxFits(&m.cfg, m.act, m.attn_nax, m.fused)) {
++    if (try tpAll(mla.dsparkNaxFits(&m.cfg, m.act, m.attn_nax, m.fused))) {
+         const fills = [_]usize{ 1, @min(@as(usize, 8), limit - 1) };
+         for (fills, 0..) |fill, fi| {
+             if (fi > 0 and fill == fills[0]) continue;
+@@ -629,7 +638,7 @@ fn warmOwnBlocks(m: *Model, t1: u32) !void {
+     try warmRun(chunk);
+     // Warm matrix gather `RB=1/2` PSOs (`dsv41_index_scores_{nax,smat}_gather`) even when `few * cand_block_size < index_nax_keys`
+     // or for non-default `cand_block_size` / `W=f32`.
+-    if (m.index_nax and m.index_nax_keys > 0) {
++    if (try tpAny(m.index_nax and m.index_nax_keys > 0)) {
+         const saved_keys = m.index_nax_keys;
+         m.index_nax_keys = 0;
+         defer m.index_nax_keys = saved_keys;
+@@ -933,7 +942,12 @@ fn warmRound(m: *Model, t1: u32, w: usize) !void {
+ pub fn warmOwnImages(m: *Model) !void {
+     const c = &m.cfg;
+     if (c.image_token_id == 0) return;
+-    for (m.layers[0..c.layers]) |*ly| if (ly.gate_bias_vl.ctx == null) return;
++    var has_vl = true;
++    for (m.layers[0..c.layers]) |*ly| if (ly.gate_bias_vl.ctx == null) {
++        has_vl = false;
++        break;
++    };
++    if (!try tpAll(has_vl)) return;
+     dsv41_model.resetState(m);
+     defer dsv41_model.resetState(m);
+     const was = dsv41_model.ownBegin(m);
+diff --git a/src/dsv41/dsv41_weights.zig b/src/dsv41/dsv41_weights.zig
+index fa7bd4e..ed9568d 100644
+--- a/src/dsv41/dsv41_weights.zig
++++ b/src/dsv41/dsv41_weights.zig
+@@ -1527,7 +1527,16 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path:
+         var made = mlx.mlx_array_new();
+         const prod = try lc.res(mlx.mlx_multiply(&made, qw, kw, lc.s), &made);
+         try lc.stageEval(prod);
+-        var table: engram.Table = if (preload_opt) |ep| blk: {
++        const skip_engram_disk = @import("../tp_types.zig").skipLocalEngramFiles();
++        var table: engram.Table = if (skip_engram_disk) .{
++            .fd = -1,
++            .rows = e.rows[i],
++            .head_dim = e.head_dim,
++            .w_off = 0,
++            .s_off = 0,
++            .sdim = e.head_dim / 32,
++            .w_row = e.head_dim,
++        } else if (preload_opt) |ep| blk: {
+             const t = ep.tables[i].?;
+             ep.tables[i] = null;
+             break :blk t;
+@@ -1540,7 +1549,7 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path:
+             table.close();
+         }
+         const fallback = if (preload_opt) |ep| ep.fallback[i] else false;
+-        if (!fallback and plan.resident_scales and !table.hasResidentScales()) {
++        if (!skip_engram_disk and !fallback and plan.resident_scales and !table.hasResidentScales()) {
+             table.loadResidentScales(lc.gpa) catch |err| switch (err) {
+                 error.OutOfMemory => if (policy.options.pins.resident_scales == true) return err,
+                 else => return err,
+@@ -1552,8 +1561,8 @@ pub fn initEngramWithPreload(lc: *LoadCtx, w: *model_weights.Weights, dir_path:
+         }
+         // Omit RowCache.s allocation when e8m0 scales are RAM-resident to avoid duplicating scales.
+         const cache_sdim: u32 = if (table.hasResidentScales()) 0 else e.head_dim / 32;
+-        var rows = @min(plan.cache_rows_per_table, e.rows[i]);
+-        if (plan.resident_scales and !table.hasResidentScales()) {
++        var rows: u64 = if (skip_engram_disk) 0 else @min(plan.cache_rows_per_table, e.rows[i]);
++        if (!skip_engram_disk and plan.resident_scales and !table.hasResidentScales()) {
+             log.warn("[engram] layer {d}: resident scale budget unavailable, keeping disk-backed scales\n", .{l});
+             // Inline scales on a small table can cost more than the entire released sidecar.
+             const budget = engram.RowCache.bytesFor(rows, e.head_dim, 0) +| engram_store.ScaleBuf.maxBilledBytes(e.rows[i], cache_sdim);
+diff --git a/src/expert_geometry.zig b/src/expert_geometry.zig
+index 78bf29d..2c9a414 100644
+--- a/src/expert_geometry.zig
++++ b/src/expert_geometry.zig
+@@ -2,6 +2,7 @@
+ //! `src/arch/vtable.zig`, `src/arch/config.zig`, `src/expert_store.zig`, and `src/expert_quant.zig`.
+ //!
+ //! Zero imports of `arch/config.zig`, `model.zig`, `model_weights.zig`, or `expert_stream.zig`.
++const std = @import("std");
+ const expert_drop = @import("expert_drop.zig");
+ const pair1_slots = @import("pair1_slots.zig");
+ pub const expert_trellis = @import("sushi_trellis").format;
+@@ -82,6 +83,16 @@ pub const Geometry = struct {
+     pub fn kept(self: Geometry) u16 {
+         return self.experts - self.drop_n;
+     }
++
++    /// True when TP routed-expert shards on disk are already pre-sliced per rank (`SUSHI_TP_PRESLICED_EXPERTS=1`).
++    pub fn preslicedTp() bool {
++        return if (std.c.getenv("SUSHI_TP_PRESLICED_EXPERTS")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
++    }
++
++    /// The intermediate width of routed-expert tensors stored on disk.
++    pub fn packIntermediate(self: Geometry, full_inter: u32) u32 {
++        return if (preslicedTp()) self.intermediate else full_inter;
++    }
+ };
+ 
+ /// Routed experts are leading-index banks or individual source tensors.
+diff --git a/src/expert_io_tp_backend.zig b/src/expert_io_tp_backend.zig
+index 88e9bb9..abcba5c 100644
+--- a/src/expert_io_tp_backend.zig
++++ b/src/expert_io_tp_backend.zig
+@@ -33,6 +33,7 @@ pub const tp_execCollective = Impl.tp_execCollective;
+ pub const tp_waitAsyncSum = Impl.tp_waitAsyncSum;
+ pub const tp_asyncSumDeinit = Impl.tp_asyncSumDeinit;
+ pub const tp_allGatherBytes = Impl.tp_allGatherBytes;
++pub const tp_broadcastBytes = Impl.tp_broadcastBytes;
+ pub const tp_bcastBytes = Impl.tp_bcastBytes;
+ pub const tp_barrier = Impl.tp_barrier;
+ pub const tp_minU32 = Impl.tp_minU32;
+diff --git a/src/expert_io_tp_call.zig b/src/expert_io_tp_call.zig
+index e85d4c3..f876be6 100644
+--- a/src/expert_io_tp_call.zig
++++ b/src/expert_io_tp_call.zig
+@@ -45,6 +45,7 @@ pub const Sigs = struct {
+     pub const tp_waitAsyncSum = fn (*anyopaque) anyerror!void;
+     pub const tp_asyncSumDeinit = fn (*anyopaque) void;
+     pub const tp_allGatherBytes = fn (std.mem.Allocator, []const u8, usize, *anyopaque) anyerror!void;
++    pub const tp_broadcastBytes = fn ([]u8, u32) anyerror!void;
+     pub const tp_bcastBytes = fn ([]u8) anyerror!void;
+     pub const tp_barrier = fn () anyerror!void;
+     pub const tp_minU32 = fn (u32) anyerror!u32;
+diff --git a/src/expert_io_tp_exports.zig b/src/expert_io_tp_exports.zig
+index 2124717..57d504e 100644
+--- a/src/expert_io_tp_exports.zig
++++ b/src/expert_io_tp_exports.zig
+@@ -225,6 +225,10 @@ pub const Impl = struct {
+         dst.* = try tp.allGatherBytes(gpa, local, max_peer_bytes);
+     }
+ 
++    pub fn tp_broadcastBytes(buf: []u8, root: u32) anyerror!void {
++        return tp.broadcastBytes(buf, root);
++    }
++
+     pub fn tp_bcastBytes(buf: []u8) anyerror!void {
+         return tp.bcastBytes(buf);
+     }
+diff --git a/src/expert_store.zig b/src/expert_store.zig
+index 1045aa4..f0cbb85 100644
+--- a/src/expert_store.zig
++++ b/src/expert_store.zig
+@@ -23,6 +23,7 @@ pub const StoreShape = expert_geometry.StoreShape;
+ pub const TpMoeSlice = expert_geometry.TpMoeSlice;
+ pub const TpExpertRange = expert_geometry.TpExpertRange;
+ pub const Geometry = expert_geometry.Geometry;
++pub const preslicedTpExperts = Geometry.preslicedTp;
+ 
+ pub const SourceSpan = pack.SourceSpan;
+ 
+@@ -1802,7 +1803,7 @@ fn populateTrellisGroupedLayer(
+             var lo_off: u64 = 0;
+             var out_per_expert: u64 = full_per_expert;
+             var strided: ?pack.Strided = null;
+-            if (geometry.tp_moe_slice) |sl| {
++            if (if (preslicedTpExperts()) null else geometry.tp_moe_slice) |sl| {
+                 const slice_ax: ?usize = switch (name.part) {
+                     0 => if (name.projection == 2) (if (name.pair_major) @as(usize, 2) else @as(usize, 1)) else (if (name.pair_major) @as(usize, 1) else @as(usize, 2)),
+                     1 => if (name.projection == 2) @as(usize, 1) else null,
+@@ -1841,7 +1842,7 @@ fn populateTrellisGroupedLayer(
+     try plan.finish(geometry.experts, 1, false, geometry.experts);
+     // A pair-major pack starts every trellis on a page of its shard, so its pools start on pages and a fill can skip the bounce.
+     // On-the-fly TP slicing offsets into an unsplit shard, so skip page-aligned bounce bypass.
+-    const on_pages = store.tile_order == .pair_major and geometry.tp_moe_slice == null and geometry.tp_expert_range == null;
++    const on_pages = store.tile_order == .pair_major and (geometry.tp_moe_slice == null or preslicedTpExperts()) and geometry.tp_expert_range == null;
+     const layer_spans = store.spans[@as(usize, layer) * geometry.experts * component_count ..][0 .. @as(usize, geometry.experts) * component_count];
+     const cut = try pack.groupedLayerSpans(
+         &plan,
+diff --git a/src/expert_stream/bulk.zig b/src/expert_stream/bulk.zig
+index cd6a8d4..a687b9c 100644
+--- a/src/expert_stream/bulk.zig
++++ b/src/expert_stream/bulk.zig
+@@ -161,7 +161,7 @@ pub fn BulkFor(comptime Engine: type) type {
+         /// True when every active layer is rate-grouped, not borrowed, needs no CPU tile reshuffle, and uses contiguous
+         /// un-sliced spans (no intra-expert `strided` TP slices), so `bulkFillGrouped` can read straight into `PageSlab`s.
+         pub fn canBulkFillGrouped(self: *const Engine) bool {
+-            if (self.geometry.tp_moe_slice != null) return false;
++            if (self.geometry.tp_moe_slice != null and !quant.preslicedTpExperts()) return false;
+             var any = false;
+             for (self.layers) |*layer| {
+                 if (!layer.active) continue;
+diff --git a/src/hy4flash/hy4_drafter.zig b/src/hy4flash/hy4_drafter.zig
+index bd87ce8..7c50223 100644
+--- a/src/hy4flash/hy4_drafter.zig
++++ b/src/hy4flash/hy4_drafter.zig
+@@ -125,7 +125,7 @@ pub fn verifyCurveFor(n: usize, tp_world: tp.TpWorld) ?group_sched.VerifyCurve {
+             .at24_ms = 36.0 + 4.2 * t,
+             .at32_ms = 44.4 + 4.2 * t,
+         },
+-        .tp4, .tp8 => .{
++        .tp3, .tp4, .tp8 => .{
+             .plain_ms = 12.1 + 5.3 * t,
+             .at16_ms = 20.1 + 2.1 * t,
+             .step_ms = 1.2 + 0.45 * t,
+diff --git a/src/hy4flash/hy4_tp.zig b/src/hy4flash/hy4_tp.zig
+index 05a06c6..664ef92 100644
+--- a/src/hy4flash/hy4_tp.zig
++++ b/src/hy4flash/hy4_tp.zig
+@@ -313,7 +313,7 @@ pub fn soloCostPriorsForWorld(
+         return switch (tp_world) {
+             .tp1 => .{ .plain_ms = 22.0, .step_ms = 3.2, .draft_ms = 2.6 },
+             .tp2 => .{ .plain_ms = 14.0, .step_ms = 1.9, .draft_ms = 2.6 },
+-            .tp4, .tp8 => .{ .plain_ms = 9.8, .step_ms = 1.2, .draft_ms = 2.6 },
++            .tp3, .tp4, .tp8 => .{ .plain_ms = 9.8, .step_ms = 1.2, .draft_ms = 2.6 },
+         };
+     }
+     return switch (codec) {
+@@ -321,12 +321,12 @@ pub fn soloCostPriorsForWorld(
+             .tp1 => .{ .plain_ms = 13.3, .step_ms = 1.60, .draft_ms = 1.7 },
+             // Calibrated against live 2x80c Hy4.1-Flash STQ TP2 `insight spec` trace.
+             .tp2 => .{ .plain_ms = 13.29, .step_ms = 1.565, .draft_ms = 2.15 },
+-            .tp4, .tp8 => .{ .plain_ms = 9.5, .step_ms = 1.05, .draft_ms = 2.15 },
++            .tp3, .tp4, .tp8 => .{ .plain_ms = 9.5, .step_ms = 1.05, .draft_ms = 2.15 },
+         },
+         .mxfp4_dense, .mxfp4_ragged, .fast6_fast8, .bf16_fp8 => switch (tp_world) {
+             .tp1 => .{ .plain_ms = 15.5, .step_ms = 1.90, .draft_ms = 1.7 },
+             .tp2 => .{ .plain_ms = 14.8, .step_ms = 1.75, .draft_ms = 2.15 },
+-            .tp4, .tp8 => .{ .plain_ms = 10.6, .step_ms = 1.18, .draft_ms = 2.15 },
++            .tp3, .tp4, .tp8 => .{ .plain_ms = 10.6, .step_ms = 1.18, .draft_ms = 2.15 },
+         },
+     };
+ }
+@@ -361,7 +361,7 @@ pub fn specProfileForDevice(
+                 .draft_ms = default_group_cost_policy.resident.draft_ms,
+             },
+             .tp2 => .{ .base_ms = 11.8, .row_ms = 1.05, .draft_ms = 2.15 },
+-            .tp4, .tp8 => .{ .base_ms = 9.0, .row_ms = 0.80, .draft_ms = 2.15 },
++            .tp3, .tp4, .tp8 => .{ .base_ms = 9.0, .row_ms = 0.80, .draft_ms = 2.15 },
+         };
+         break :blk .{
+             .resident = .{
+diff --git a/src/mistral5/mistral5_types.zig b/src/mistral5/mistral5_types.zig
+index 331fdb3..e4b25af 100644
+--- a/src/mistral5/mistral5_types.zig
++++ b/src/mistral5/mistral5_types.zig
+@@ -522,13 +522,13 @@ pub fn soloCostPriorsForWorld(
+             return switch (tp_world) {
+                 .tp1 => .{ .plain_ms = 16.0, .step_ms = 3.0, .draft_ms = 3.5 },
+                 .tp2 => .{ .plain_ms = 10.0, .step_ms = 1.8, .draft_ms = 3.5 },
+-                .tp4, .tp8 => .{ .plain_ms = 7.2, .step_ms = 1.1, .draft_ms = 3.5 },
++                .tp3, .tp4, .tp8 => .{ .plain_ms = 7.2, .step_ms = 1.1, .draft_ms = 3.5 },
+             };
+         }
+         return switch (tp_world) {
+             .tp1 => .{ .plain_ms = 42.0, .step_ms = 7.5, .draft_ms = 4.5 },
+             .tp2 => .{ .plain_ms = 25.0, .step_ms = 4.2, .draft_ms = 4.5 },
+-            .tp4, .tp8 => .{ .plain_ms = 17.0, .step_ms = 2.5, .draft_ms = 4.5 },
++            .tp3, .tp4, .tp8 => .{ .plain_ms = 17.0, .step_ms = 2.5, .draft_ms = 4.5 },
+         };
+     }
+ 
+@@ -537,12 +537,12 @@ pub fn soloCostPriorsForWorld(
+             .stq_pair1 => switch (tp_world) {
+                 .tp1 => .{ .plain_ms = 7.2, .step_ms = 0.65, .draft_ms = 0.8 },
+                 .tp2 => .{ .plain_ms = 4.6, .step_ms = 0.40, .draft_ms = 0.8 },
+-                .tp4, .tp8 => .{ .plain_ms = 3.4, .step_ms = 0.28, .draft_ms = 0.8 },
++                .tp3, .tp4, .tp8 => .{ .plain_ms = 3.4, .step_ms = 0.28, .draft_ms = 0.8 },
+             },
+             .mxfp4_dense, .mxfp4_ragged, .stq_trellis, .fast6_fast8, .bf16_fp8 => switch (tp_world) {
+                 .tp1 => .{ .plain_ms = 7.8, .step_ms = 0.7, .draft_ms = 0.8 },
+                 .tp2 => .{ .plain_ms = 4.9, .step_ms = 0.45, .draft_ms = 0.8 },
+-                .tp4, .tp8 => .{ .plain_ms = 3.6, .step_ms = 0.30, .draft_ms = 0.8 },
++                .tp3, .tp4, .tp8 => .{ .plain_ms = 3.6, .step_ms = 0.30, .draft_ms = 0.8 },
+             },
+         };
+     }
+@@ -551,17 +551,17 @@ pub fn soloCostPriorsForWorld(
+         .stq_pair1 => switch (tp_world) {
+             .tp1 => .{ .plain_ms = 17.5, .step_ms = 1.9, .draft_ms = 1.0 },
+             .tp2 => .{ .plain_ms = 11.2, .step_ms = 1.15, .draft_ms = 1.0 },
+-            .tp4, .tp8 => .{ .plain_ms = 8.2, .step_ms = 0.75, .draft_ms = 1.0 },
++            .tp3, .tp4, .tp8 => .{ .plain_ms = 8.2, .step_ms = 0.75, .draft_ms = 1.0 },
+         },
+         .mxfp4_ragged => switch (tp_world) {
+             .tp1 => .{ .plain_ms = 21.0, .step_ms = 2.3, .draft_ms = 1.0 },
+             .tp2 => .{ .plain_ms = 13.2, .step_ms = 1.4, .draft_ms = 1.0 },
+-            .tp4, .tp8 => .{ .plain_ms = 9.6, .step_ms = 0.9, .draft_ms = 1.0 },
++            .tp3, .tp4, .tp8 => .{ .plain_ms = 9.6, .step_ms = 0.9, .draft_ms = 1.0 },
+         },
+         .mxfp4_dense, .stq_trellis, .fast6_fast8, .bf16_fp8 => switch (tp_world) {
+             .tp1 => .{ .plain_ms = 20.5, .step_ms = 2.2, .draft_ms = 1.0 },
+             .tp2 => .{ .plain_ms = 13.0, .step_ms = 1.35, .draft_ms = 1.0 },
+-            .tp4, .tp8 => .{ .plain_ms = 9.4, .step_ms = 0.85, .draft_ms = 1.0 },
++            .tp3, .tp4, .tp8 => .{ .plain_ms = 9.4, .step_ms = 0.85, .draft_ms = 1.0 },
+         },
+     };
+ }
+@@ -599,33 +599,33 @@ pub fn specProfileForDevice(
+             .stq_pair1 => switch (tp_world) {
+                 .tp1 => .{ .base_ms = 7.2, .row_ms = 0.90 },
+                 .tp2 => .{ .base_ms = 4.6, .row_ms = 0.55 },
+-                .tp4, .tp8 => .{ .base_ms = 3.4, .row_ms = 0.35 },
++                .tp3, .tp4, .tp8 => .{ .base_ms = 3.4, .row_ms = 0.35 },
+             },
+             .mxfp4_dense => switch (tp_world) {
+                 .tp1 => .{ .base_ms = 7.8, .row_ms = 1.00 },
+                 .tp2 => .{ .base_ms = 4.9, .row_ms = 0.60 },
+-                .tp4, .tp8 => .{ .base_ms = 3.6, .row_ms = 0.40 },
++                .tp3, .tp4, .tp8 => .{ .base_ms = 3.6, .row_ms = 0.40 },
+             },
+             .mxfp4_ragged, .stq_trellis, .fast6_fast8, .bf16_fp8 => switch (tp_world) {
+                 .tp1 => .{ .base_ms = 7.8, .row_ms = 1.05 },
+                 .tp2 => .{ .base_ms = 4.9, .row_ms = 0.65 },
+-                .tp4, .tp8 => .{ .base_ms = 3.6, .row_ms = 0.42 },
++                .tp3, .tp4, .tp8 => .{ .base_ms = 3.6, .row_ms = 0.42 },
+             },
+         } else switch (codec) {
+             .stq_pair1 => switch (tp_world) {
+                 .tp1 => .{ .base_ms = 15.0, .row_ms = 3.50 },
+                 .tp2 => .{ .base_ms = 10.5, .row_ms = 1.90 },
+-                .tp4, .tp8 => .{ .base_ms = 7.8, .row_ms = 1.10 },
++                .tp3, .tp4, .tp8 => .{ .base_ms = 7.8, .row_ms = 1.10 },
+             },
+             .mxfp4_dense => switch (tp_world) {
+                 .tp1 => .{ .base_ms = 18.5, .row_ms = 3.80 },
+                 .tp2 => .{ .base_ms = 12.2, .row_ms = 2.10 },
+-                .tp4, .tp8 => .{ .base_ms = 8.8, .row_ms = 1.25 },
++                .tp3, .tp4, .tp8 => .{ .base_ms = 8.8, .row_ms = 1.25 },
+             },
+             .mxfp4_ragged, .stq_trellis, .fast6_fast8, .bf16_fp8 => switch (tp_world) {
+                 .tp1 => .{ .base_ms = 19.0, .row_ms = 3.90 },
+                 .tp2 => .{ .base_ms = 12.5, .row_ms = 2.20 },
+-                .tp4, .tp8 => .{ .base_ms = 9.0, .row_ms = 1.30 },
++                .tp3, .tp4, .tp8 => .{ .base_ms = 9.0, .row_ms = 1.30 },
+             },
+         };
+         break :blk .{
+diff --git a/src/model.zig b/src/model.zig
+index 7d1d697..1ac905a 100644
+--- a/src/model.zig
++++ b/src/model.zig
+@@ -1413,8 +1413,11 @@ pub const ModelConfig = struct {
+         };
+         const wired_pin = @import("wired_pin.zig");
+         const server_state = @import("runtime_state.zig");
++        const asym_tp = std.c.getenv("SUSHI_TP_MOE_SPLITS") != null or std.c.getenv("SUSHI_TP_ATTN_SPLITS") != null;
+         const wired_limit_mb: u64 = if (ov) |o|
+             (o.wired_limit_mb orelse (wired_pin.wiredLimitMbOverride().* orelse wired_pin.wireLimitsNow().iogpu_mb))
++        else if (asym_tp)
++            0
+         else
+             (wired_pin.wiredLimitMbOverride().* orelse wired_pin.wireLimitsNow().iogpu_mb);
+         const wired_limit_bytes: u64 = wired_limit_mb *| (1024 * 1024);
+@@ -1511,7 +1514,7 @@ pub const ModelConfig = struct {
+             .inter_grain => |ig| {
+                 if (self.moe_intermediate_size > 0 and self.moe_intermediate_size % ig.grain_elements == 0) {
+                     const grains = self.moe_intermediate_size / ig.grain_elements;
+-                    if (@import("tp/slice_plan.zig").grainRange(grains, sp.rank, sp.worldSize())) |mr| {
++                    if (@import("tp/slice_plan.zig").weightedGrainRange("SUSHI_TP_MOE_SPLITS", grains, sp.rank, sp.worldSize())) |mr| {
+                         inter.* = (mr.hi - mr.lo) * ig.grain_elements;
+                         tp_moe.* = .{ .lo = mr.lo, .hi = mr.hi, .grains = grains };
+                     } else |_| {}
+diff --git a/src/model_weights.zig b/src/model_weights.zig
+index e38ffdf..bc8772b 100644
+--- a/src/model_weights.zig
++++ b/src/model_weights.zig
+@@ -575,7 +575,8 @@ pub fn loadWeightsForConfigWithCatalogImpl(
+             try pack_revision_mod.verify(io, allocator, catalog.dir_path, rev);
+         }
+     }
+-    if (config.expert_layout == .trellis_k4) try @import("pack_index.zig").validateTileOrderCatalog(catalog, config, config.expert_tile_order, config.expertGeometry().hidden, config.moe_intermediate_size);
++    const expert_geo = config.expertGeometry();
++    if (config.expert_layout == .trellis_k4) try @import("pack_index.zig").validateTileOrderCatalog(catalog, config, config.expert_tile_order, expert_geo.hidden, expert_geo.packIntermediate(config.moe_intermediate_size));
+     if (config.expert_layout == .trellis_k4 and !(arch_config.facts(config) orelse arch_config.Facts{}).reads_own_source) try @import("pack_index.zig").validateTrellisCatalog(catalog, allocator, config);
+     const load_scope = try arch_cooler.WeightsScope.begin(config);
+     defer load_scope.end();
+diff --git a/src/pack_index.zig b/src/pack_index.zig
+index 1dff1a4..3626c4a 100644
+--- a/src/pack_index.zig
++++ b/src/pack_index.zig
+@@ -254,7 +254,9 @@ fn checkRoutedTable(config: *const model.ModelConfig, layer: []const u8, table:
+ 
+ fn validateTrellisLayerWithIndex(source: *const SourceIndex, index: ?*const TrellisSourceIndex, allocator: Allocator, config: *const model.ModelConfig, layer_prefix: []const u8) !@import("sushi_trellis").GroupLayout {
+     // The experts' own width (`expertGeometry`).
+-    var plan = @import("sushi_trellis").GroupLayout.init(config.expertGeometry().hidden, config.moe_intermediate_size, config.expert_quant_rate);
++    const expert_geo = config.expertGeometry();
++    const pack_inter = if (std.mem.startsWith(u8, layer_prefix, "mtp.")) config.moe_intermediate_size else expert_geo.packIntermediate(config.moe_intermediate_size);
++    var plan = @import("sushi_trellis").GroupLayout.init(expert_geo.hidden, pack_inter, config.expert_quant_rate);
+     plan.rates = config.expert_quant_rates;
+     const layout = arch_config.packLayout(config);
+     plan.streams_groups = layout.streams_groups;
+@@ -514,7 +516,8 @@ pub fn validateTileOrderCatalog(catalog: *const CheckpointCatalog, config: ?*con
+             if (seen_major and seen_pack) return error.TrellisTileOrderMixed;
+             if (parsed.tileOrder() != order) return error.TrellisTileOrderMismatch;
+             if (entry.ndim > 5) return error.TrellisGroupGeometry;
+-            _ = try exl3.group_layout.trellisRate(order, entry.shapeSlice(), if (parsed.projection == 2) inter else hidden, if (parsed.projection == 2) hidden else inter);
++            const eff_inter = if (std.mem.startsWith(u8, key, "mtp.")) (if (config) |cfg| cfg.moe_intermediate_size else inter) else inter;
++            _ = try exl3.group_layout.trellisRate(order, entry.shapeSlice(), if (parsed.projection == 2) eff_inter else hidden, if (parsed.projection == 2) hidden else eff_inter);
+         }
+         if (holds) try exl3.shardTileOrderAgrees(order, shard.metaValue("tile_order"));
+     }
+diff --git a/src/qwen4/qwen4_tp.zig b/src/qwen4/qwen4_tp.zig
+index 275980c..effddb3 100644
+--- a/src/qwen4/qwen4_tp.zig
++++ b/src/qwen4/qwen4_tp.zig
+@@ -309,13 +309,13 @@ pub fn soloCostPriorsForWorld(
+             return switch (tp_world) {
+                 .tp1 => .{ .plain_ms = 8.4, .step_ms = 1.55, .draft_ms = 0.55 },
+                 .tp2 => .{ .plain_ms = 5.5, .step_ms = 0.95, .draft_ms = 0.55 },
+-                .tp4, .tp8 => .{ .plain_ms = 4.1, .step_ms = 0.62, .draft_ms = 0.55 },
++                .tp3, .tp4, .tp8 => .{ .plain_ms = 4.1, .step_ms = 0.62, .draft_ms = 0.55 },
+             };
+         }
+         return switch (tp_world) {
+             .tp1 => .{ .plain_ms = 11.4, .step_ms = 2.31, .draft_ms = 0.75 },
+             .tp2 => .{ .plain_ms = 7.4, .step_ms = 1.40, .draft_ms = 0.75 },
+-            .tp4, .tp8 => .{ .plain_ms = 5.4, .step_ms = 0.88, .draft_ms = 0.75 },
++            .tp3, .tp4, .tp8 => .{ .plain_ms = 5.4, .step_ms = 0.88, .draft_ms = 0.75 },
+         };
+     }
+ 
+@@ -324,12 +324,12 @@ pub fn soloCostPriorsForWorld(
+             .stq_trellis, .stq_pair1 => switch (tp_world) {
+                 .tp1 => .{ .plain_ms = 7.2, .step_ms = 1.15, .draft_ms = 0.50 },
+                 .tp2 => .{ .plain_ms = 4.7, .step_ms = 0.70, .draft_ms = 0.50 },
+-                .tp4, .tp8 => .{ .plain_ms = 3.5, .step_ms = 0.45, .draft_ms = 0.50 },
++                .tp3, .tp4, .tp8 => .{ .plain_ms = 3.5, .step_ms = 0.45, .draft_ms = 0.50 },
+             },
+             .mxfp4_dense, .mxfp4_ragged, .fast6_fast8, .bf16_fp8 => switch (tp_world) {
+                 .tp1 => .{ .plain_ms = 8.2, .step_ms = 1.35, .draft_ms = 0.50 },
+                 .tp2 => .{ .plain_ms = 5.3, .step_ms = 0.82, .draft_ms = 0.50 },
+-                .tp4, .tp8 => .{ .plain_ms = 3.9, .step_ms = 0.52, .draft_ms = 0.50 },
++                .tp3, .tp4, .tp8 => .{ .plain_ms = 3.9, .step_ms = 0.52, .draft_ms = 0.50 },
+             },
+         };
+     }
+@@ -338,12 +338,12 @@ pub fn soloCostPriorsForWorld(
+         .stq_trellis, .stq_pair1 => switch (tp_world) {
+             .tp1 => .{ .plain_ms = 11.85, .step_ms = 2.05, .draft_ms = 0.68 },
+             .tp2 => .{ .plain_ms = 7.60, .step_ms = 1.20, .draft_ms = 0.68 },
+-            .tp4, .tp8 => .{ .plain_ms = 5.40, .step_ms = 0.72, .draft_ms = 0.68 },
++            .tp3, .tp4, .tp8 => .{ .plain_ms = 5.40, .step_ms = 0.72, .draft_ms = 0.68 },
+         },
+         .mxfp4_dense, .mxfp4_ragged, .fast6_fast8, .bf16_fp8 => switch (tp_world) {
+             .tp1 => .{ .plain_ms = 13.5, .step_ms = 2.40, .draft_ms = 0.68 },
+             .tp2 => .{ .plain_ms = 8.6, .step_ms = 1.42, .draft_ms = 0.68 },
+-            .tp4, .tp8 => .{ .plain_ms = 6.1, .step_ms = 0.86, .draft_ms = 0.68 },
++            .tp3, .tp4, .tp8 => .{ .plain_ms = 6.1, .step_ms = 0.86, .draft_ms = 0.68 },
+         },
+     };
+ }
+diff --git a/src/tp.zig b/src/tp.zig
+index 39861e0..bf9bed6 100644
+--- a/src/tp.zig
++++ b/src/tp.zig
+@@ -1826,6 +1826,29 @@ pub fn allGatherBytes(gpa: std.mem.Allocator, local: []const u8, max_peer_bytes:
+     };
+ }
+ 
++pub fn replicateAttn() bool {
++    return slice_plan.SlicePlan.replicateAttn();
++}
++
++pub fn engramOwnerRank() ?u32 {
++    const raw = std.c.getenv("SUSHI_TP_ENGRAM_OWNER") orelse return null;
++    return std.fmt.parseInt(u32, std.mem.trim(u8, std.mem.span(raw), " \t\r\n"), 10) catch null;
++}
++
++pub fn skipLocalEngramFiles() bool {
++    const owner = engramOwnerRank() orelse return false;
++    const my_rk: u32 = if (on()) shared().rank else (if (std.c.getenv("MLX_RANK")) |r| (std.fmt.parseInt(u32, std.mem.span(r), 10) catch 0) else 0);
++    return my_rk != owner;
++}
++
++pub fn broadcastBytes(buf: []u8, root: u32) !void {
++    if (isLost()) return error.TpLost;
++    if (!configured() or buf.len == 0) return;
++    try waitWorkerIdle();
++    const g = &(rt().grp orelse return error.TpNotInitialized);
++    g.broadcast(buf.ptr, buf.len, root) catch |e| return failTransportAt(e, "broadcast_bytes");
++}
++
+ pub fn bcastBytes(buf: []u8) !void {
+     if (isLost()) return error.TpLost;
+     if (!configured() or buf.len == 0) return;
+diff --git a/src/tp/contract.zig b/src/tp/contract.zig
+index 833ffe0..2a982aa 100644
+--- a/src/tp/contract.zig
++++ b/src/tp/contract.zig
+@@ -13,10 +13,11 @@ pub const SoloCostPriors = cost_model.SoloCostPriors;
+ /// RDMA zero-credit inline buffer capacity (`480 KiB`).
+ pub const RDMA_ZERO_CREDIT_BYTES: usize = 480 * 1024;
+ 
+-/// Supported TP world sizes (`1, 2, 4, 8`).
++/// Supported TP world sizes (`1, 2, 3, 4, 8`).
+ pub const TpWorld = enum(u32) {
+     tp1 = 1,
+     tp2 = 2,
++    tp3 = 3,
+     tp4 = 4,
+     tp8 = 8,
+ 
+@@ -24,6 +25,7 @@ pub const TpWorld = enum(u32) {
+         return switch (size) {
+             1 => .tp1,
+             2 => .tp2,
++            3 => .tp3,
+             4 => .tp4,
+             8 => .tp8,
+             else => error.SushiTpGeometry,
+@@ -412,12 +414,14 @@ test "contract: WireGeometry.validateBucket0 accepts 7.5 KiB..16 KiB rows and re
+ test "contract: TpWorld, TpSessionEpoch, EpochedSnapId, and bindModel" {
+     try testing.expectEqual(TpWorld.tp1, try TpWorld.checkedFromSize(1));
+     try testing.expectEqual(TpWorld.tp2, try TpWorld.checkedFromSize(2));
++    try testing.expectEqual(TpWorld.tp3, try TpWorld.checkedFromSize(3));
+     try testing.expectEqual(TpWorld.tp4, try TpWorld.checkedFromSize(4));
+     try testing.expectEqual(TpWorld.tp8, try TpWorld.checkedFromSize(8));
+     try testing.expect(!TpWorld.tp1.isDistributed());
+     try testing.expect(TpWorld.tp2.isDistributed());
++    try testing.expect(TpWorld.tp3.isDistributed());
+     try expectError(error.SushiTpGeometry, TpWorld.checkedFromSize(0));
+-    try expectError(error.SushiTpGeometry, TpWorld.checkedFromSize(3));
++    try expectError(error.SushiTpGeometry, TpWorld.checkedFromSize(5));
+     try expectError(error.SushiTpGeometry, TpWorld.checkedFromSize(6));
+ 
+     try testing.expect(!TpSessionEpoch.invalid.isValid());
+diff --git a/src/tp/ibv_shim.c b/src/tp/ibv_shim.c
+index 8b4ed33..e158a6b 100644
+--- a/src/tp/ibv_shim.c
++++ b/src/tp/ibv_shim.c
+@@ -512,6 +512,64 @@ void ibv_shim_bf16_sum4_sw(const uint16_t* a, const uint16_t* b, const uint16_t*
+     }
+ }
+ 
++// Rank order a+b, then +c, rounding to bf16 after each add (bit-exact with allReduceDirect for TP=3).
++static __attribute__((target("arch=armv8.6-a"), noinline))
++void bf16_sum3_hw(const uint16_t* a, const uint16_t* b, const uint16_t* c, uint16_t* out, size_t n) {
++    size_t i = 0;
++    for (; i + 16 <= n; i += 16) {
++        const bfloat16x8_t a0 = vreinterpretq_bf16_u16(vld1q_u16(a + i));
++        const bfloat16x8_t a1 = vreinterpretq_bf16_u16(vld1q_u16(a + i + 8));
++        const bfloat16x8_t b0 = vreinterpretq_bf16_u16(vld1q_u16(b + i));
++        const bfloat16x8_t b1 = vreinterpretq_bf16_u16(vld1q_u16(b + i + 8));
++        const bfloat16x8_t c0 = vreinterpretq_bf16_u16(vld1q_u16(c + i));
++        const bfloat16x8_t c1 = vreinterpretq_bf16_u16(vld1q_u16(c + i + 8));
++
++        const bfloat16x8_t ab0 = vcvtq_high_bf16_f32(
++            vcvtq_low_bf16_f32(vaddq_f32(vcvtq_low_f32_bf16(a0), vcvtq_low_f32_bf16(b0))),
++            vaddq_f32(vcvtq_high_f32_bf16(a0), vcvtq_high_f32_bf16(b0)));
++        const bfloat16x8_t ab1 = vcvtq_high_bf16_f32(
++            vcvtq_low_bf16_f32(vaddq_f32(vcvtq_low_f32_bf16(a1), vcvtq_low_f32_bf16(b1))),
++            vaddq_f32(vcvtq_high_f32_bf16(a1), vcvtq_high_f32_bf16(b1)));
++
++        const bfloat16x8_t r0 = vcvtq_high_bf16_f32(
++            vcvtq_low_bf16_f32(vaddq_f32(vcvtq_low_f32_bf16(ab0), vcvtq_low_f32_bf16(c0))),
++            vaddq_f32(vcvtq_high_f32_bf16(ab0), vcvtq_high_f32_bf16(c0)));
++        const bfloat16x8_t r1 = vcvtq_high_bf16_f32(
++            vcvtq_low_bf16_f32(vaddq_f32(vcvtq_low_f32_bf16(ab1), vcvtq_low_f32_bf16(c1))),
++            vaddq_f32(vcvtq_high_f32_bf16(ab1), vcvtq_high_f32_bf16(c1)));
++
++        vst1q_u16(out + i, vreinterpretq_u16_bf16(r0));
++        vst1q_u16(out + i + 8, vreinterpretq_u16_bf16(r1));
++    }
++    for (; i + 4 <= n; i += 4) {
++        const float32x4_t x = vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(a + i)));
++        const float32x4_t y = vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(b + i)));
++        const float32x4_t z = vcvt_f32_bf16(vreinterpret_bf16_u16(vld1_u16(c + i)));
++        const bfloat16x4_t xy = vcvt_bf16_f32(vaddq_f32(x, y));
++        vst1_u16(out + i, vreinterpret_u16_bf16(vcvt_bf16_f32(vaddq_f32(vcvt_f32_bf16(xy), z))));
++    }
++    for (; i < n; i++) {
++        const __bf16 xy = ((const __bf16*)a)[i] + ((const __bf16*)b)[i];
++        ((__bf16*)out)[i] = xy + ((const __bf16*)c)[i];
++    }
++}
++
++__attribute__((noinline))
++void ibv_shim_bf16_sum3_sw(const uint16_t* a, const uint16_t* b, const uint16_t* c, uint16_t* out, size_t n) {
++    for (size_t i = 0; i < n; i++) {
++        const uint16_t xy = f32_to_bf16_sw(bf16_to_f32_sw(a[i]) + bf16_to_f32_sw(b[i]));
++        out[i] = f32_to_bf16_sw(bf16_to_f32_sw(xy) + bf16_to_f32_sw(c[i]));
++    }
++}
++
++void ibv_shim_bf16_sum3(const uint16_t* a, const uint16_t* b, const uint16_t* c, uint16_t* out, size_t n) {
++    if (ibv_shim_has_bf16()) {
++        bf16_sum3_hw(a, b, c, out, n);
++    } else {
++        ibv_shim_bf16_sum3_sw(a, b, c, out, n);
++    }
++}
++
+ void ibv_shim_bf16_sum4(const uint16_t* a, const uint16_t* b, const uint16_t* c, const uint16_t* d, uint16_t* out, size_t n) {
+     if (ibv_shim_has_bf16()) {
+         bf16_sum4_hw(a, b, c, d, out, n);
+diff --git a/src/tp/ibv_shim.h b/src/tp/ibv_shim.h
+index c62487d..c328ab7 100644
+--- a/src/tp/ibv_shim.h
++++ b/src/tp/ibv_shim.h
+@@ -80,7 +80,9 @@ void ibv_shim_bf16_sum_inplace(const uint16_t* __restrict src, uint16_t* __restr
+ void ibv_shim_bf16_sum2(const uint16_t* __restrict a, const uint16_t* __restrict b, uint16_t* __restrict out, size_t n);
+ void ibv_shim_bf16_sum_inplace_sw(const uint16_t* __restrict src, uint16_t* __restrict dst, size_t n);
+ void ibv_shim_bf16_sum2_sw(const uint16_t* __restrict a, const uint16_t* __restrict b, uint16_t* __restrict out, size_t n);
+-// Four-rank sum in rank order, rounded to bf16 after each add.
++// Three-rank and four-rank sums in rank order, rounded to bf16 after each add.
++void ibv_shim_bf16_sum3(const uint16_t* a, const uint16_t* b, const uint16_t* c, uint16_t* out, size_t n);
++void ibv_shim_bf16_sum3_sw(const uint16_t* a, const uint16_t* b, const uint16_t* c, uint16_t* out, size_t n);
+ void ibv_shim_bf16_sum4(const uint16_t* a, const uint16_t* b, const uint16_t* c, const uint16_t* d, uint16_t* out, size_t n);
+ void ibv_shim_bf16_sum4_sw(const uint16_t* a, const uint16_t* b, const uint16_t* c, const uint16_t* d, uint16_t* out, size_t n);
+ 
+diff --git a/src/tp/jaccl/mesh.zig b/src/tp/jaccl/mesh.zig
+index 9047490..ac9ace2 100644
+--- a/src/tp/jaccl/mesh.zig
++++ b/src/tp/jaccl/mesh.zig
+@@ -267,7 +267,7 @@ pub const MeshGroup = struct {
+             }
+         }
+         errdefer self.closeAllFixedBuckets();
+-        if (size == 2 or size == 4) try self.openFixedSum();
++        if (size >= 2 and size <= 4) try self.openFixedSum();
+         if (!opts.commit_later) try self.side_channel.endFormation();
+         self.side_channel.io_timeout_ms = @max(@divTrunc(timeout_ns, std.time.ns_per_ms), 1);
+         return self;
+@@ -651,7 +651,7 @@ pub const MeshGroup = struct {
+         }
+         const elem_b = dt.elemBytes();
+         const total_bytes = count * elem_b;
+-        if (dt == .bf16 and (self.size == 2 or self.size == 4)) {
++        if (dt == .bf16 and self.size >= 2 and self.size <= 4) {
+             if (fixedBucketIndex(total_bytes)) |b_idx| {
+                 if (self.fixed_sum_buckets[b_idx]) |peers| {
+                     try self.drainBaseWireSends(0);
+@@ -822,10 +822,10 @@ pub const MeshGroup = struct {
+         const elem_b = dt.elemBytes();
+         const n_bytes = count * elem_b;
+         if (self.size == 2 and n_bytes <= MAX_BUFFER_SIZE) return self.allReduceTwoRankSingleChunk(dt, w, in_ptr, out_ptr, count);
+-        if (dt == .bf16 and self.size == 4 and n_bytes <= MESH_RS_MIN_BYTES) {
++        if (dt == .bf16 and (self.size == 3 or self.size == 4) and n_bytes <= MESH_RS_MIN_BYTES) {
+             var mesh_peers: [4]MeshPeer = undefined;
+             for (self.conns[w], 0..) |*cn, i| mesh_peers[i] = MeshPeer.from(Connection, cn);
+-            return exchangeFour(.bf16_sum, FourExchangeHost.from(MeshGroup, self, &mesh_peers), w, in_ptr[0..n_bytes], out_ptr);
++            return exchangeFour(.bf16_sum, FourExchangeHost.from(MeshGroup, self, mesh_peers[0..self.size]), w, in_ptr[0..n_bytes], out_ptr);
+         }
+         if (self.wide_rdma_enabled and self.wide_ready and n_bytes >= WIDE_MIN_BYTES) {
+             return self.allSumWireWide(dt, w, in_ptr, out_ptr, count);
+@@ -1184,7 +1184,7 @@ pub const MeshGroup = struct {
+             if (ready) |r| r.fire();
+             return;
+         }
+-        if ((self.size == 2 or self.size == 4) and n_bytes <= fixed_sum_bucket_bytes[0]) {
++        if (self.size >= 2 and self.size <= 4 and n_bytes <= fixed_sum_bucket_bytes[0]) {
+             if (self.fixed_sum_buckets[0]) |peers| {
+                 try self.drainBaseWireSends(0);
+                 const slot = self.fixed_send_tracker.slot;
+@@ -1206,10 +1206,10 @@ pub const MeshGroup = struct {
+                 );
+             }
+         }
+-        if (self.size == 4 and fitsFourExchange(n_bytes, MAX_BUFFER_SIZE)) {
++        if ((self.size == 3 or self.size == 4) and fitsFourExchange(n_bytes, MAX_BUFFER_SIZE)) {
+             var mesh_peers: [4]MeshPeer = undefined;
+             for (self.conns[0], 0..) |*cn, i| mesh_peers[i] = MeshPeer.from(Connection, cn);
+-            try exchangeFour(.gather, FourExchangeHost.from(MeshGroup, self, &mesh_peers), 0, in_ptr[0..n_bytes], out_ptr);
++            try exchangeFour(.gather, FourExchangeHost.from(MeshGroup, self, mesh_peers[0..self.size]), 0, in_ptr[0..n_bytes], out_ptr);
+             if (ready) |r| r.fire();
+             return;
+         }
+diff --git a/src/tp/jaccl/mesh_fixed.zig b/src/tp/jaccl/mesh_fixed.zig
+index 58d3793..e76ba94 100644
+--- a/src/tp/jaccl/mesh_fixed.zig
++++ b/src/tp/jaccl/mesh_fixed.zig
+@@ -232,8 +232,9 @@ pub fn prepareMeshReceives(peers: []const MeshPeer, rank: usize, chunks: usize,
+     }
+ }
+ 
+-/// One padded payload to each of three peers, then a rank-ordered BF16 sum or a gather.
++/// One padded payload to each peer (TP3 or TP4), then a rank-ordered BF16 sum or a gather.
+ pub fn exchangeFour(comptime op: enum { bf16_sum, gather }, host: FourExchangeHost, w: usize, input: []const u8, out: [*]u8) !void {
++    std.debug.assert(host.peers.len == 3 or host.peers.len == 4);
+     try host.drain_wire_sends_fn(host.ctx, w);
+     const local = host.send_buf_slice_fn(host.ctx, w, 0);
+     if (!fitsFourExchange(input.len, local.len)) return error.JacclSendTooLarge;
+@@ -250,8 +251,12 @@ pub fn exchangeFour(comptime op: enum { bf16_sum, gather }, host: FourExchangeHo
+         parts[p] = conn.recv_data_fn(conn.ctx, conn.popArrived().?.slot);
+     }
+     switch (op) {
+-        .bf16_sum => c.ibv_shim_bf16_sum4(@ptrCast(@alignCast(parts[0])), @ptrCast(@alignCast(parts[1])), @ptrCast(@alignCast(parts[2])), @ptrCast(@alignCast(parts[3])), @ptrCast(@alignCast(out)), input.len / 2),
+-        .gather => for (parts, 0..) |part, rank| @memcpy(out[rank * input.len ..][0..input.len], part[0..input.len]),
++        .bf16_sum => if (host.peers.len == 4) {
++            c.ibv_shim_bf16_sum4(@ptrCast(@alignCast(parts[0])), @ptrCast(@alignCast(parts[1])), @ptrCast(@alignCast(parts[2])), @ptrCast(@alignCast(parts[3])), @ptrCast(@alignCast(out)), input.len / 2);
++        } else {
++            c.ibv_shim_bf16_sum3(@ptrCast(@alignCast(parts[0])), @ptrCast(@alignCast(parts[1])), @ptrCast(@alignCast(parts[2])), @ptrCast(@alignCast(out)), input.len / 2);
++        },
++        .gather => for (0..host.peers.len) |rank| @memcpy(out[rank * input.len ..][0..input.len], parts[rank][0..input.len]),
+     }
+ }
+ 
+@@ -494,7 +499,7 @@ pub fn sumFixed(
+     input: []const u8,
+     out: [*]u8,
+ ) !void {
+-    std.debug.assert(peers.len == 2 or peers.len == 4);
++    std.debug.assert(peers.len >= 2 and peers.len <= 4);
+     std.debug.assert(tx_slot < PIPELINE);
+     std.debug.assert(wire_bytes <= tx.num_bytes);
+     std.debug.assert(input.len > 0 and (input.len & 1) == 0 and input.len <= wire_bytes);
+@@ -546,6 +551,8 @@ pub fn sumFixed(
+ 
+     if (peers.len == 4) {
+         c.ibv_shim_bf16_sum4(parts[0], parts[1], parts[2], parts[3], @ptrCast(@alignCast(out)), input.len / 2);
++    } else if (peers.len == 3) {
++        c.ibv_shim_bf16_sum3(parts[0], parts[1], parts[2], @ptrCast(@alignCast(out)), input.len / 2);
+     } else {
+         const p0: [*]const u8 = @ptrCast(parts[0]);
+         const p1: [*]const u8 = @ptrCast(parts[1]);
+@@ -703,7 +710,7 @@ pub fn gatherFixed(
+     input: []const u8,
+     out: [*]u8,
+ ) !void {
+-    std.debug.assert(peers.len == 2 or peers.len == 4);
++    std.debug.assert(peers.len >= 2 and peers.len <= 4);
+     std.debug.assert(tx_slot < PIPELINE);
+     std.debug.assert(wire_bytes <= tx.num_bytes);
+     std.debug.assert(input.len > 0 and input.len <= wire_bytes);
+diff --git a/src/tp/slice_plan.zig b/src/tp/slice_plan.zig
+index cbcb98b..964a196 100644
+--- a/src/tp/slice_plan.zig
++++ b/src/tp/slice_plan.zig
+@@ -226,12 +226,20 @@ pub const SlicePlan = struct {
+         return plan;
+     }
+ 
++    pub fn replicateAttn() bool {
++        if (envStr("SUSHI_TP_REPLICATE_ATTN")) |v| {
++            return !(std.mem.eql(u8, v, "0") or std.ascii.eqlIgnoreCase(v, "false"));
++        }
++        return false;
++    }
++
+     pub fn attnRange(self: SlicePlan) !GrainRange {
+-        return grainRange(self.attn_grains, self.rank, self.size);
++        if (replicateAttn()) return .{ .lo = 0, .hi = self.attn_grains };
++        return weightedGrainRange("SUSHI_TP_ATTN_SPLITS", self.attn_grains, self.rank, self.size);
+     }
+ 
+     pub fn moeRange(self: SlicePlan) !GrainRange {
+-        return grainRange(self.moe_grains, self.rank, self.size);
++        return weightedGrainRange("SUSHI_TP_MOE_SPLITS", self.moe_grains, self.rank, self.size);
+     }
+ 
+     pub fn headRange(self: SlicePlan) !GrainRange {
+@@ -245,12 +253,17 @@ pub const SlicePlan = struct {
+ 
+     /// Resolves a model-agnostic `Rule` into this rank's concrete axis `Slice`.
+     pub fn sliceForRule(self: SlicePlan, rule: Rule) !?Slice {
++        if (rule.family == .attn and replicateAttn()) return null;
+         const grains = switch (rule.family) {
+             .attn => self.attn_grains,
+             .moe => self.moe_grains,
+             .head => if (self.head_grains == 0) return null else self.head_grains,
+         };
+-        const gr = try grainRange(grains, self.rank, self.size);
++        const gr = switch (rule.family) {
++            .attn => try self.attnRange(),
++            .moe => try self.moeRange(),
++            .head => try self.headRange(),
++        };
+         return .{ .axis = rule.axis, .lo = gr.lo, .hi = gr.hi, .grains = grains };
+     }
+ 
+@@ -261,6 +274,32 @@ pub const SlicePlan = struct {
+     }
+ };
+ 
++/// Optional asymmetric grain splits via env (e.g. `SUSHI_TP_MOE_SPLITS=7,7,4` or `12,6`),
++/// matching heterogeneous Apple Silicon GPU bandwidth ratios (M5 Pro : M5 Pro : M4 Pro).
++/// Falls back to uniform `grainRange` when unset.
++pub fn weightedGrainRange(env_name: [*:0]const u8, grains: u32, r: u32, sz: u32) !GrainRange {
++    if (sz == 0 or r >= sz) return error.SushiTpGeometry;
++    const raw = envStr(env_name) orelse return grainRange(grains, r, sz);
++    var vals: [max_peers]u32 = @splat(0);
++    var n: usize = 0;
++    var sum: u32 = 0;
++    var it = std.mem.splitScalar(u8, raw, ',');
++    while (it.next()) |tok| {
++        const trimmed = std.mem.trim(u8, tok, " \t\r\n");
++        if (trimmed.len == 0) continue;
++        if (n >= max_peers) return error.SushiTpGeometry;
++        const v = std.fmt.parseInt(u32, trimmed, 10) catch return error.SushiTpGeometry;
++        if (v == 0) return error.SushiTpTooFewGrains;
++        vals[n] = v;
++        sum += v;
++        n += 1;
++    }
++    if (n != sz or sum != grains) return error.SushiTpGeometry;
++    var lo: u32 = 0;
++    for (0..r) |i| lo += vals[i];
++    return .{ .lo = lo, .hi = lo + vals[r] };
++}
++
+ /// `base, extra = divmod(grains, size)`, first `extra` ranks get `base + 1`, the rest `base`.
+ pub fn grainRange(grains: u32, r: u32, sz: u32) !GrainRange {
+     if (sz == 0 or r >= sz) return error.SushiTpGeometry;
+diff --git a/src/tp_types.zig b/src/tp_types.zig
+index 7b54f11..6415be7 100644
+--- a/src/tp_types.zig
++++ b/src/tp_types.zig
+@@ -436,6 +436,25 @@ pub fn allGatherBytes(gpa: std.mem.Allocator, local: []const u8, max_peer_bytes:
+     return out;
+ }
+ 
++pub fn replicateAttn() bool {
++    return slice_plan.SlicePlan.replicateAttn();
++}
++
++pub fn engramOwnerRank() ?u32 {
++    const raw = std.c.getenv("SUSHI_TP_ENGRAM_OWNER") orelse return null;
++    return std.fmt.parseInt(u32, std.mem.trim(u8, std.mem.span(raw), " \t\r\n"), 10) catch null;
++}
++
++pub fn skipLocalEngramFiles() bool {
++    const owner = engramOwnerRank() orelse return false;
++    const my_rk: u32 = if (on()) shared().rank else (if (std.c.getenv("MLX_RANK")) |r| (std.fmt.parseInt(u32, std.mem.span(r), 10) catch 0) else 0);
++    return my_rk != owner;
++}
++
++pub fn broadcastBytes(buf: []u8, root: u32) !void {
++    return call_mod.call("tp_broadcastBytes", .{ buf, root });
++}
++
+ pub fn bcastBytes(buf: []u8) !void {
+     return call_mod.call("tp_bcastBytes", .{buf});
+ }
+diff --git a/src/trunk_moe.zig b/src/trunk_moe.zig
+index 90c45dd..e867814 100644
+--- a/src/trunk_moe.zig
++++ b/src/trunk_moe.zig
+@@ -43,6 +43,62 @@ const decodeRowsProjection = verify_moe.decodeRowsProjection;
+ const decodeProfileEnabled = forward_diag.decodeProfileEnabled;
+ const decodeProfileRows = forward_diag.decodeProfileRows;
+ const expertPickGpu = moe_stream_compute.expertPickGpu;
++
++/// Universal zero-overhead Spiky-MoE live router profiler (`SUSHI_EXPERT_USAGE_OUT=<abs>.json`).
++/// Accumulates routed expert hit counts directly from host `occurrences` and writes Sushi's
++/// native version-1 `expert_usage.json` on the last MoE layer (zero overhead when unset).
++const UsageRecorder = struct {
++    const max_layers: usize = 128;
++    const max_experts: usize = 512;
++    var cached_path: ?(?[*:0]const u8) = null;
++    var counts: [max_layers][max_experts]u64 = @splat(@splat(0));
++
++    fn path() ?[*:0]const u8 {
++        if (cached_path) |p| return p;
++        const raw = std.c.getenv("SUSHI_EXPERT_USAGE_OUT");
++        const out: ?[*:0]const u8 = if (raw) |r| (if (r[0] != 0) r else null) else null;
++        cached_path = out;
++        return out;
++    }
++
++    fn record(layer: u16, first_moe: u16, num_layers: u16, num_experts: u16, occ: []const u16) void {
++        const out_path = path() orelse return;
++        if (layer < first_moe or layer >= num_layers) return;
++        const li: usize = layer - first_moe;
++        const n_moe: usize = num_layers - first_moe;
++        if (li >= max_layers or n_moe > max_layers or num_experts > max_experts) return;
++        for (occ) |e| {
++            if (e < num_experts) counts[li][e] += 1;
++        }
++        if (layer + 1 == num_layers) {
++            const alloc = std.heap.page_allocator;
++            var buf: std.ArrayList(u8) = .empty;
++            defer buf.deinit(alloc);
++            var num_buf: [32]u8 = undefined;
++            buf.appendSlice(alloc, "{\"version\":1,\"source\":\"spiky-moe-live\",\"layers\":[") catch return;
++            for (0..n_moe) |r| {
++                if (r > 0) buf.append(alloc, ',') catch return;
++                buf.append(alloc, '[') catch return;
++                for (0..num_experts) |e| {
++                    if (e > 0) buf.append(alloc, ',') catch return;
++                    const s = std.fmt.bufPrint(&num_buf, "{d}", .{counts[r][e]}) catch return;
++                    buf.appendSlice(alloc, s) catch return;
++                }
++                buf.append(alloc, ']') catch return;
++            }
++            buf.appendSlice(alloc, "]}\n") catch return;
++            const fd = std.c.open(out_path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
++            if (fd < 0) return;
++            defer _ = std.c.close(fd);
++            var off: usize = 0;
++            while (off < buf.items.len) {
++                const n = std.c.write(fd, buf.items[off..].ptr, buf.items.len - off);
++                if (n <= 0) break;
++                off += @intCast(n);
++            }
++        }
++    }
++};
+ const expertSpecApplies = moe_stream_compute.expertSpecApplies;
+ const expertSwapKind = moe_stream_compute.expertSwapKind;
+ const gatherQmv = moe_gqmv.gatherQmv;
+@@ -676,7 +732,7 @@ fn streamedMoeResult(self: *Trunk, stream_ctx: MoeStreamCtx, expert_x: mlx.mlx_a
+     // A resident rate-grouped layer maps a decode's picks to slots on the GPU: no host read stalls the forward on it.
+     // A wider route keeps the host's, which stages its experts' work rather than run every row at once.
+     const decode_rows = streamRows(mlx.getShape(inds)) <= sushi_trellis.kernels.DECODE_ROWS_MAX;
+-    if (decode_rows and swap_logits.ctx == null and self.imatrix == null) if (engine.residentRoute(stream_ctx.layer)) |rr| {
++    if (decode_rows and swap_logits.ctx == null and self.imatrix == null and UsageRecorder.path() == null) if (engine.residentRoute(stream_ctx.layer)) |rr| {
+         var slots = mlx.mlx_array_new();
+         defer _ = mlx.mlx_array_free(slots);
+         try mlx.check(mlx.mlx_take_axis(&slots, rr.map, ids_contiguous, 0, self.s));
+@@ -804,6 +860,7 @@ pub fn finishStreamedMoe(self: *Trunk, work: *const StreamMoe, mw: *const MoeMlp
+     const routed_ids = if (!dry and spec_host != null) try self.allocator.dupe(u16, occurrences) else &[_]u16{};
+     defer if (routed_ids.len > 0) self.allocator.free(routed_ids);
+     if (!dry and swap_logits.ctx != null) try swapMissedExperts(self, engine, stream_ctx.layer, occurrences, swap_logits, expert_plan.shared().pick_tolerance);
++    if (!dry) UsageRecorder.record(stream_ctx.layer, @intCast(self.config.first_k_dense_replace), @intCast(self.config.num_hidden_layers), @intCast(self.config.num_experts), occurrences);
+     detail.read_ns = sync_clock.lap();
+     if (!dry) engine.noteRoute(stream_ctx.layer, self.moe_layers.?[stream_ctx.layer].attn == .full, detail);
+     var prepared = if (dry) blk: {

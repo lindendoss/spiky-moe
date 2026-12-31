@@ -38,7 +38,7 @@ EDIT_DIR = Path.home() / "models/uncensor_1214"
 OBD_PLAN = Path.home() / "models/obd_v2_cluster_plan.json"
 UNC_TRUNKS_DIR = Path.home() / "models/obd_v2_unc_trunks"
 OUT_ROOT = Path.home() / "models/obd_v2_tp3"
-BENTO_BIN = Path(shutil.which("bento") or (Path.home() / ".local/share/sushi-v1.11.2-combo/bento"))
+BENTO_BIN = Path(shutil.which("bento") or (Path.home() / ".local/share/sushi-v2.0.0-combo/bento"))
 
 PAGE = 16384
 GRAINS = 18

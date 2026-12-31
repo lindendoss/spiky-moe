@@ -1,0 +1,13 @@
+{
+  "model": "Qwen4-35B-A3B-Sushi-STQ-4bpw",
+  "architecture": "qwen4_moe",
+  "num_layers": 40,
+  "num_experts": 256,
+  "top_k": 8,
+  "source": "spiky-moe-qwen4-35b-medicine-stem-code-v1",
+  "total_routed_hits": 684800,
+  "top32_share": 0.6031,
+  "bottom32_share": 0.0007,
+  "bottom64_share": 0.0072,
+  "recommended_drop_expert_tight_ram": 32
+}
